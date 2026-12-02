@@ -1,0 +1,31 @@
+﻿* text=auto eol=lf
+
+# force CRLF line endings for VMT files and sound scripts
+[attr]gillbates text eol=crlf
+*.vmt gillbates
+assets/backup/scripts/*.txt gillbates
+backup/scripts/*.txt gillbates
+
+# binary files (never line-ending convert)
+*.pcf binary
+*.vpk binary
+*.mdl binary
+*.vtf binary
+*.vtx binary
+*.vvd binary
+*.phy binary
+*.dll binary
+*.exe binary
+*.ico binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.zip binary
+*.mp3 binary
+*.wav binary
+*.ogg binary
+*.nut text
+
+# remove vendored stuff from stats
+assets/backup/** linguist-vendored
+assets/studio/** linguist-vendored
