@@ -1,0 +1,7 @@
+target/
+casual-preloader.exe
+casual-preloader-rs.exe
+userdata/
+*.log
+assets/studio/.git
+
