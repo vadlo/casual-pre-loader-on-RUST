@@ -84,12 +84,18 @@ pub fn validate_mod_structure(folder_path: &Path) -> ValidationResult {
     }
 
     let mut type_detected = "unknown".to_string();
-    let any_ui = subdirs.iter().any(|s| s.to_string_lossy().contains("ui"));
+    let any_ui = subdirs
+        .iter()
+        .filter_map(|s| s.file_name())
+        .any(|name| name.to_string_lossy().to_lowercase().contains("ui"));
     if found_valid_folders.iter().any(|f| f == "resource") || any_ui {
         let resource_dir = folder_path.join("resource");
         if resource_dir.exists() {
             let ui_dir = resource_dir.join("ui");
-            if ui_dir.exists() || resource_dir.parent().map(|p| p.join("info.vdf").exists()).unwrap_or(false) || folder_path.join("..").join("info.vdf").exists() || resource_dir.join("..").join("info.vdf").exists() {
+            // A HUD ships its layouts in `resource/ui` and/or a root-level `info.vdf`.
+            // Only look inside this mod folder: a sibling addon's `info.vdf` must not
+            // turn an unrelated mod into a HUD.
+            if ui_dir.exists() || folder_path.join("info.vdf").exists() {
                 type_detected = "hud".to_string();
             }
         }
@@ -301,4 +307,61 @@ pub fn validate_vpk_structure(vpk_path: &Path) -> ValidationResult {
         Err(e) => errors.push(format!("Error validating VPK structure: {e}")),
     }
     ValidationResult { is_valid: errors.is_empty(), errors, warnings, type_detected }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cpl_validator_{}_{}", std::process::id(), name));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn hud_detected_by_resource_ui() {
+        let root = temp_dir("hud_ui");
+        fs::create_dir_all(root.join("resource").join("ui")).unwrap();
+        fs::write(root.join("resource").join("ui").join("hudlayout.res"), "").unwrap();
+        let r = validate_mod_structure(&root);
+        assert_eq!(r.type_detected, "hud");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hud_detected_by_root_info_vdf() {
+        let root = temp_dir("hud_info");
+        fs::create_dir_all(root.join("resource")).unwrap();
+        fs::write(root.join("info.vdf"), "").unwrap();
+        let r = validate_mod_structure(&root);
+        assert_eq!(r.type_detected, "hud");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sibling_info_vdf_does_not_make_hud() {
+        // A neighbouring mod's info.vdf (parent dir) must not classify this mod as HUD.
+        let parent = temp_dir("sibling_info");
+        fs::write(parent.join("info.vdf"), "").unwrap();
+        let root = parent.join("SomeMod");
+        fs::create_dir_all(root.join("resource")).unwrap();
+        let r = validate_mod_structure(&root);
+        assert_eq!(r.type_detected, "unknown");
+        assert!(r.is_valid);
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn config_mod_is_not_hud() {
+        let root = temp_dir("cfg_mod");
+        fs::create_dir_all(root.join("cfg")).unwrap();
+        fs::write(root.join("cfg").join("autoexec.cfg"), "").unwrap();
+        let r = validate_mod_structure(&root);
+        assert_eq!(r.type_detected, "unknown");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

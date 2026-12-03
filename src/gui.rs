@@ -289,14 +289,10 @@ impl App {
                 valid_selections.push(name.clone());
             }
         }
-        // restore order: restored list is appended reversed
+        // The saved list is in install order (last installed wins). The list shown in
+        // the UI is the reverse: highest priority on top. Restoring it the other way
+        // around flipped the load order on every launch.
         self.load_order = valid_selections.iter().rev().cloned().collect();
-        // `restore_order` adds reversed; then `get_load_order` reverses back
-        // original restore_order(addon_names): for name in reversed(addon_names): add; get_load_order reverses -> original order
-        self.load_order = valid_selections.clone();
-        // re-check checked state
-        let checked: HashSet<String> = valid_selections.iter().cloned().collect();
-        let _ = checked;
         if saved.len() != valid_selections.len() {
             if let Some(p) = self.active_profile_mut() {
                 p.addon_selections = valid_selections;
@@ -929,10 +925,19 @@ impl App {
                     let groups = self.addon_groups.clone();
                     let search = self.addon_search.to_lowercase();
                     for (addon_type, list) in &groups {
-                        if addon_type != "unknown" {
-                            ui.add_space(4.0);
-                            ui.label(egui::RichText::new(format!("\u{2500}\u{2500}\u{2500}\u{2500} {} \u{2500}\u{2500}\u{2500}\u{2500}", title_case(addon_type))).color(FG_MUTED).small());
+                        // "unknown" is rendered once below under its own header.
+                        // Rendering it here as well (without a header) made every
+                        // untyped addon appear twice and visually fall under the
+                        // previous group header (e.g. under "Hud").
+                        if addon_type == "unknown" || list.is_empty() {
+                            continue;
                         }
+                        let has_match = search.is_empty() || list.iter().any(|i| i.addon_name.to_lowercase().contains(&search));
+                        if !has_match {
+                            continue;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(format!("\u{2500}\u{2500}\u{2500}\u{2500} {} \u{2500}\u{2500}\u{2500}\u{2500}", title_case(addon_type))).color(FG_MUTED).small());
                         for info in list {
                             if !search.is_empty() && !info.addon_name.to_lowercase().contains(&search) {
                                 continue;
@@ -955,7 +960,11 @@ impl App {
                             });
                         }
                     }
-                    if groups.get("unknown").map(|l| !l.is_empty()).unwrap_or(false) {
+                    if groups
+                        .get("unknown")
+                        .map(|l| !l.is_empty() && (search.is_empty() || l.iter().any(|i| i.addon_name.to_lowercase().contains(&search))))
+                        .unwrap_or(false)
+                    {
                         ui.add_space(4.0);
                         ui.label(egui::RichText::new("\u{2500}\u{2500}\u{2500}\u{2500} Unknown Addons \u{2500}\u{2500}\u{2500}\u{2500}").color(FG_MUTED).small());
                         for info in &groups["unknown"] {
