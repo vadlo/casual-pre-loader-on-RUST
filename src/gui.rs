@@ -822,7 +822,11 @@ impl App {
                     }
                 }
                 let row_label = if total_count > 0 { format!("{mod_name} ({checked_count}/{total_count})") } else { mod_name.clone() };
-                ui.label(egui::RichText::new(row_label).strong().color(FG_DEFAULT));
+                let label_resp = ui.add(
+                    egui::Label::new(egui::RichText::new(row_label).strong().color(FG_DEFAULT))
+                        .sense(egui::Sense::click()),
+                );
+                label_resp.context_menu(|ui| self.particle_mod_context_menu(ui, &mod_name));
                 // Select All button
                 if ui.button("Select All").clicked() {
                     self.select_all_row(&mod_name);
@@ -942,22 +946,7 @@ impl App {
                             if !search.is_empty() && !info.addon_name.to_lowercase().contains(&search) {
                                 continue;
                             }
-                            let name = info.addon_name.clone();
-                            let selected = self.selected_addon.as_deref() == Some(name.as_str());
-                            let checked = self.load_order.contains(&name);
-                            ui.horizontal(|ui| {
-                                let mut chk = checked;
-                                if ui.checkbox(&mut chk, "").changed() {
-                                    self.toggle_addon_checked(&name, chk);
-                                }
-                                let resp = ui.selectable_label(selected, &name);
-                                if resp.clicked() {
-                                    self.selected_addon = Some(name.clone());
-                                }
-                                if resp.double_clicked() {
-                                    self.toggle_addon_checked(&name, !checked);
-                                }
-                            });
+                            self.addon_row(ui, info);
                         }
                     }
                     if groups
@@ -968,21 +957,10 @@ impl App {
                         ui.add_space(4.0);
                         ui.label(egui::RichText::new("\u{2500}\u{2500}\u{2500}\u{2500} Unknown Addons \u{2500}\u{2500}\u{2500}\u{2500}").color(FG_MUTED).small());
                         for info in &groups["unknown"] {
-                            let name = info.addon_name.clone();
-                            if !search.is_empty() && !name.to_lowercase().contains(&search) {
+                            if !search.is_empty() && !info.addon_name.to_lowercase().contains(&search) {
                                 continue;
                             }
-                            let selected = self.selected_addon.as_deref() == Some(name.as_str());
-                            let checked = self.load_order.contains(&name);
-                            ui.horizontal(|ui| {
-                                let mut chk = checked;
-                                if ui.checkbox(&mut chk, "").changed() {
-                                    self.toggle_addon_checked(&name, chk);
-                                }
-                                if ui.selectable_label(selected, &name).clicked() {
-                                    self.selected_addon = Some(name.clone());
-                                }
-                            });
+                            self.addon_row(ui, info);
                         }
                     }
                 });
@@ -1061,6 +1039,107 @@ impl App {
                 });
             });
         });
+    }
+
+    /// One row of the "Available Addons" list: checkbox + name, selectable, with the
+    /// original app's right-click context menu (Edit mod.json / Export as VPK /
+    /// Enable / Disable / Delete).
+    fn addon_row(&mut self, ui: &mut egui::Ui, info: &AddonInfo) {
+        let name = info.addon_name.clone();
+        let selected = self.selected_addon.as_deref() == Some(name.as_str());
+        let checked = self.load_order.contains(&name);
+
+        let desired = egui::vec2(ui.available_width(), 22.0);
+        let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+        let cb_rect = egui::Rect::from_min_size(rect.min + egui::vec2(2.0, 3.0), egui::vec2(16.0, 16.0));
+        if ui.is_rect_visible(rect) {
+            if selected {
+                ui.painter().rect_filled(rect, 2.0, ui.visuals().selection.bg_fill);
+            } else if response.hovered() {
+                ui.painter().rect_filled(rect, 2.0, ui.visuals().widgets.hovered.weak_bg_fill);
+            }
+            let fill = if checked { PRIMARY } else { CODE_BG };
+            ui.painter().rect_filled(cb_rect, 3.0, fill);
+            ui.painter().rect_stroke(cb_rect, 3.0, egui::Stroke::new(1.0, FG_LIGHTER), egui::StrokeKind::Inside);
+            if checked {
+                let c = cb_rect.center();
+                let stroke = egui::Stroke::new(2.0, egui::Color32::WHITE);
+                ui.painter().line_segment([egui::pos2(c.x - 4.5, c.y), egui::pos2(c.x - 1.0, c.y + 3.5)], stroke);
+                ui.painter().line_segment([egui::pos2(c.x - 1.0, c.y + 3.5), egui::pos2(c.x + 4.5, c.y - 3.5)], stroke);
+            }
+            ui.painter().text(
+                egui::pos2(cb_rect.max.x + 8.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                &name,
+                egui::FontId::proportional(14.0),
+                FG_DEFAULT,
+            );
+        }
+
+        if response.double_clicked() {
+            self.toggle_addon_checked(&name, !checked);
+        } else if response.clicked() {
+            let on_checkbox = response.interact_pointer_pos().map(|p| cb_rect.contains(p)).unwrap_or(false);
+            if on_checkbox {
+                self.toggle_addon_checked(&name, !checked);
+            } else {
+                self.selected_addon = Some(name.clone());
+            }
+        }
+
+        response.context_menu(|ui| self.addon_context_menu(ui, info));
+    }
+
+    fn addon_context_menu(&mut self, ui: &mut egui::Ui, info: &AddonInfo) {
+        let name = info.addon_name.clone();
+        if ui.button("Edit mod.json").clicked() {
+            self.open_modjson_editor(info);
+            ui.close();
+        }
+        if ui.button("Export as VPK").clicked() {
+            self.export_addon = Some(info.file_path.clone());
+            self.export_name = info.file_path.replace(' ', "_");
+            self.show_export_dialog = true;
+            ui.close();
+        }
+        ui.separator();
+        let enabled = self.load_order.contains(&name);
+        if ui.add_enabled(!enabled, egui::Button::new("Enable")).clicked() {
+            self.toggle_addon_checked(&name, true);
+            ui.close();
+        }
+        if ui.add_enabled(enabled, egui::Button::new("Disable")).clicked() {
+            self.toggle_addon_checked(&name, false);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Delete").clicked() {
+            self.confirm = Some(ConfirmDialog {
+                title: "Delete Addon".to_string(),
+                message: format!("Permanently delete addon '{name}'? This cannot be undone."),
+                action: ConfirmAction::DeleteAddons(vec![name.clone()]),
+            });
+            ui.close();
+        }
+    }
+
+    fn particle_mod_context_menu(&mut self, ui: &mut egui::Ui, mod_name: &str) {
+        let url = self.mod_urls.get(mod_name).cloned();
+        if let Some(url) = url {
+            if ui.button("Open mod page").clicked() {
+                let _ = open::that(url);
+                ui.close();
+            }
+            ui.separator();
+        }
+        if ui.button("Delete").clicked() {
+            self.confirm = Some(ConfirmDialog {
+                title: "Delete Particle Mod".to_string(),
+                message: format!("Permanently delete particle mod '{mod_name}'? This cannot be undone."),
+                action: ConfirmAction::DeleteParticles(mod_name.to_string()),
+            });
+            ui.close();
+        }
     }
 
     fn addon_details_ui(&mut self, ui: &mut egui::Ui) {
