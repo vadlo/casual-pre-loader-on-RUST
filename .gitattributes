@@ -9,6 +9,7 @@ backup/scripts/*.txt gillbates
 # binary files (never line-ending convert)
 *.pcf binary
 *.vpk binary
+*.bsp binary
 *.mdl binary
 *.vtf binary
 *.vtx binary

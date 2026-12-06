@@ -43,6 +43,7 @@ use theme::*;
 enum Page {
     Particles,
     Addons,
+    CompVM,
     Settings,
 }
 
@@ -62,7 +63,14 @@ enum ConfirmAction {
     DeleteProfile(String),
     NoAddonsSelected,
     Restore,
+    UninstallCompVm,
     Unchecked, // generic
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompVmOutcome {
+    Generated,
+    Uninstalled,
 }
 
 enum Message {
@@ -70,6 +78,7 @@ enum Message {
     Finished,
     Error(String),
     Success(String, bool /*is_uninstall*/),
+    CompVmDone(Result<CompVmOutcome, String>),
 }
 
 pub struct App {
@@ -156,6 +165,14 @@ pub struct App {
 
     // particle selections staging for install
     pending_selections: BTreeMap<String, String>,
+
+    // CompVM tab
+    compvm_class: usize,
+    compvm_selections: BTreeMap<String, bool>,
+    compvm_preload_room: bool,
+    compvm_guide: Option<String>,
+    compvm_auto_install: bool,
+    compvm_textures: HashMap<String, egui::TextureHandle>,
 }
 
 impl App {
@@ -168,6 +185,11 @@ impl App {
         let tf_path = settings.active().map(|p| p.game_path.clone()).unwrap_or_default();
         let sourcemod = settings.active().map(|p| p.sourcemod).unwrap_or(Sourcemods::Default);
         let details_collapsed = settings.details_collapsed;
+        let mut compvm_selections = settings.active().map(|p| p.compvm_selections.clone()).unwrap_or_default();
+        if compvm_selections.is_empty() {
+            compvm_selections = crate::core::compvm_data::default_selections();
+        }
+        let compvm_preload_room = settings.active().map(|p| p.compvm_preload_room).unwrap_or(true);
         let mod_urls = load_mod_urls(&config);
 
         App {
@@ -227,6 +249,12 @@ impl App {
             update_info: Vec::new(),
             splash_started: std::time::Instant::now(),
             pending_selections: BTreeMap::new(),
+            compvm_class: 0,
+            compvm_selections,
+            compvm_preload_room,
+            compvm_guide: None,
+            compvm_auto_install: true,
+            compvm_textures: HashMap::new(),
         }
     }
 
@@ -236,6 +264,16 @@ impl App {
 
     fn save_addon_metadata(&self) {
         let _ = settings::save_addon_metadata(&self.config.addon_metadata_file, &self.addon_metadata);
+    }
+
+    fn save_compvm_settings(&mut self) {
+        let selections = self.compvm_selections.clone();
+        let preload_room = self.compvm_preload_room;
+        if let Some(profile) = self.active_profile_mut() {
+            profile.compvm_selections = selections;
+            profile.compvm_preload_room = preload_room;
+        }
+        self.save_settings();
     }
 
     fn active_profile_mut(&mut self) -> Option<&mut Profile> {
@@ -440,6 +478,88 @@ impl App {
         });
     }
 
+    fn start_compvm_install(&mut self) {
+        let any_selected = crate::core::compvm_data::all_options()
+            .any(|option| option.enabled && self.compvm_selections.get(option.key).copied().unwrap_or(false));
+        if !any_selected {
+            self.message_popup = Some((
+                "No Viewmodels Selected".to_string(),
+                "Select at least one option on the CompVM tab before installing.".to_string(),
+            ));
+            return;
+        }
+        let tf_path = match crate::core::sourcemod::diagnose_game_directory(Some(&self.tf_path)) {
+            Ok(path) => path,
+            Err(reason) => {
+                self.message_popup = Some((
+                    "Invalid target directory!".to_string(),
+                    format!(
+                        "No game directory configured! Set it in Settings.\n\n{reason}\n\nChecked path: {}",
+                        self.tf_path.display()
+                    ),
+                ));
+                return;
+            }
+        };
+        self.tf_path = tf_path.clone();
+        self.save_compvm_settings();
+
+        let config = self.config.clone();
+        let selections = self.compvm_selections.clone();
+        let install_preload = self.compvm_preload_room;
+        let (tx, rx) = channel::<Message>();
+        self.progress_rx = Some(rx);
+        self.processing = true;
+        self.progress = 0;
+        self.progress_title = "Generating competitive viewmodels...".to_string();
+        self.progress_message = "Preparing animations...".to_string();
+
+        std::thread::spawn(move || {
+            let tx_progress = tx.clone();
+            let mut callback = move |pct: i32, msg: &str| {
+                let _ = tx_progress.send(Message::Progress(pct, msg.to_string()));
+            };
+            let result = crate::core::compvm::install_models(
+                &config,
+                &tf_path,
+                &selections,
+                install_preload,
+                &mut callback,
+            );
+            let _ = tx.send(Message::CompVmDone(result.map(|_| CompVmOutcome::Generated)));
+        });
+    }
+
+    fn start_compvm_uninstall(&mut self) {
+        let tf_path = match crate::core::sourcemod::diagnose_game_directory(Some(&self.tf_path)) {
+            Ok(path) => path,
+            Err(reason) => {
+                self.message_popup = Some((
+                    "Invalid target directory!".to_string(),
+                    format!("Could not locate the game directory: {reason}"),
+                ));
+                return;
+            }
+        };
+        self.tf_path = tf_path.clone();
+        let config = self.config.clone();
+        // Uninstalling always cleans up the preload map, even if the user has
+        // since disabled the option.
+        let remove_preload = true;
+        let (tx, rx) = channel::<Message>();
+        self.progress_rx = Some(rx);
+        self.processing = true;
+        self.progress = 0;
+        self.progress_title = "Removing competitive viewmodels...".to_string();
+        self.progress_message = "Removing addon...".to_string();
+
+        std::thread::spawn(move || {
+            let _ = tx.send(Message::Progress(30, "Removing preload map...".to_string()));
+            let result = crate::core::compvm::uninstall(&config, &tf_path, remove_preload);
+            let _ = tx.send(Message::CompVmDone(result.map(|_| CompVmOutcome::Uninstalled)));
+        });
+    }
+
     fn start_restore(&mut self) {
         let tf_path = self.tf_path.clone();
         if tf_path.as_os_str().is_empty() {
@@ -480,6 +600,66 @@ impl App {
                 Message::Finished => {
                     self.processing = false;
                     self.progress_rx = None;
+                }
+                Message::CompVmDone(result) => {
+                    self.processing = false;
+                    self.progress_rx = None;
+                    match result {
+                        Ok(CompVmOutcome::Generated) => {
+                            self.load_addons();
+                            let display = self
+                                .addon_name_mapping
+                                .iter()
+                                .find(|(_, folder)| folder.as_str() == crate::core::compvm::ADDON_FOLDER)
+                                .map(|(name, _)| name.clone())
+                                .unwrap_or_else(|| crate::core::compvm::ADDON_FOLDER.to_string());
+                            self.load_order.retain(|name| {
+                                name != &display && name != crate::core::compvm::ADDON_FOLDER
+                            });
+                            self.load_order.insert(0, display.clone());
+                            self.set_addon_selections_from_load_order();
+                            if self.compvm_auto_install {
+                                self.start_install();
+                            } else {
+                                self.message_popup = Some((
+                                    "Viewmodels generated".to_string(),
+                                    format!(
+                                        "The '{display}' addon is now at the top of the preloader load order.\n\nClick Install to pack and install it."
+                                    ),
+                                ));
+                            }
+                        }
+                        Ok(CompVmOutcome::Uninstalled) => {
+                            self.load_addons();
+                            let display = self
+                                .addon_name_mapping
+                                .iter()
+                                .find(|(_, folder)| folder.as_str() == crate::core::compvm::ADDON_FOLDER)
+                                .map(|(name, _)| name.clone())
+                                .unwrap_or_else(|| crate::core::compvm::ADDON_FOLDER.to_string());
+                            self.load_order.retain(|name| {
+                                name != &display && name != crate::core::compvm::ADDON_FOLDER
+                            });
+                            if let Some(profile) = self.active_profile_mut() {
+                                profile.addon_selections.retain(|name| {
+                                    name != &display && name != crate::core::compvm::ADDON_FOLDER
+                                });
+                            }
+                            self.set_addon_selections_from_load_order();
+                            if self.compvm_auto_install {
+                                self.start_install();
+                            } else {
+                                self.message_popup = Some((
+                                    "Viewmodels removed".to_string(),
+                                    "The competitive viewmodels addon and preload map were removed.\n\nClick Install to rebuild the preloader VPK without it."
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            self.message_popup = Some(("CompVM install failed".to_string(), error));
+                        }
+                    }
                 }
                 Message::Error(msg) => {
                     self.message_popup = Some(("Error".to_string(), msg));
@@ -660,6 +840,7 @@ impl eframe::App for App {
             for (label, page, icon) in [
                 ("Particles", Page::Particles, "\u{25C6}"),
                 ("Addons", Page::Addons, "\u{25C7}"),
+                ("CompVM", Page::CompVM, "\u{25B8}"),
                 ("Settings", Page::Settings, "\u{2699}"),
             ] {
                 let selected = self.page == page;
@@ -710,6 +891,7 @@ impl eframe::App for App {
             match self.page {
                 Page::Particles => self.particles_page(ui),
                 Page::Addons => self.addons_page(ui),
+                Page::CompVM => self.compvm_page(ui),
                 Page::Settings => self.settings_page(ui),
             }
         });
@@ -1206,6 +1388,284 @@ impl App {
         self.set_addon_selections_from_load_order();
     }
 
+    fn compvm_texture(&mut self, ctx: &egui::Context, stem: &str) -> Option<egui::TextureHandle> {
+        if let Some(handle) = self.compvm_textures.get(stem) {
+            return Some(handle.clone());
+        }
+        let bytes = crate::core::compvm::guide_image(stem)?;
+        let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+        // Guides are 960x540; upload at most 560px wide to keep the texture
+        // cache small while staying crisp at the preview size.
+        let (width, height) = image.dimensions();
+        let scale = (560.0 / width as f32).min(1.0);
+        let (width, height, image) = if scale < 1.0 {
+            let w = (width as f32 * scale).round().max(1.0) as u32;
+            let h = (height as f32 * scale).round().max(1.0) as u32;
+            (
+                w,
+                h,
+                image::imageops::resize(&image, w, h, image::imageops::FilterType::Triangle),
+            )
+        } else {
+            (width, height, image)
+        };
+        let color =
+            egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], image.as_raw());
+        let handle = ctx.load_texture(stem.to_string(), color, egui::TextureOptions::LINEAR);
+        self.compvm_textures.insert(stem.to_string(), handle.clone());
+        Some(handle)
+    }
+
+    fn compvm_page(&mut self, ui: &mut egui::Ui) {
+        use crate::core::compvm::class_changed;
+        use crate::core::compvm_data::{ClassDef, CLASSES};
+
+        // ---- bottom action bar ----
+        egui::Panel::bottom("compvm_bottom_bar").show(ui, |ui| {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                let mut preload = self.compvm_preload_room;
+                if ui
+                    .checkbox(&mut preload, "Install preload map")
+                    .on_hover_text(
+                        "Copies preload_room.bsp into tf/maps and adds\n\
+                         `map_background preload_room; wait 10; disconnect`\n\
+                         to autoexec.cfg so viewmodels preload with the game.",
+                    )
+                    .changed()
+                {
+                    self.compvm_preload_room = preload;
+                    self.save_compvm_settings();
+                }
+                let mut auto = self.compvm_auto_install;
+                if ui
+                    .checkbox(&mut auto, "Install after generating")
+                    .on_hover_text("Automatically pack and install the generated addon with the preloader.")
+                    .changed()
+                {
+                    self.compvm_auto_install = auto;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(20.0);
+                    let install = egui::Button::new(
+                        egui::RichText::new("Install Viewmodels")
+                            .strong()
+                            .size(FONT_SIZE_NORMAL)
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(PRIMARY)
+                    .min_size(egui::vec2(180.0, 34.0));
+                    if ui.add_enabled(!self.processing, install).clicked() {
+                        self.start_compvm_install();
+                    }
+                    let uninstall = egui::Button::new("Uninstall").min_size(egui::vec2(110.0, 34.0));
+                    if ui.add_enabled(!self.processing, uninstall).clicked() {
+                        self.confirm = Some(ConfirmDialog {
+                            title: "Uninstall Viewmodels".to_string(),
+                            message: "Remove the competitive viewmodels addon and the preload map from the game?"
+                                .to_string(),
+                            action: ConfirmAction::UninstallCompVm,
+                        });
+                    }
+                });
+            });
+            ui.add_space(8.0);
+        });
+
+        // ---- header ----
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            ui.heading(
+                egui::RichText::new("Competitive Viewmodels")
+                    .size(FONT_SIZE_HEADER)
+                    .strong()
+                    .color(FG_DEFAULT),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            ui.label(
+                egui::RichText::new(
+                    "Hide selected viewmodels and their animations, then install them as a normal preloader addon. Hover an option to preview it.",
+                )
+                .size(FONT_SIZE_SMALL)
+                .color(FG_MUTED),
+            );
+        });
+
+        // ---- class tabs ----
+        let selected_classes = CLASSES
+            .iter()
+            .filter(|class| class_changed(class, &self.compvm_selections))
+            .count();
+        ui.add_space(10.0);
+        egui::ScrollArea::horizontal()
+            .id_salt("compvm_class_tabs")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    for (index, class) in CLASSES.iter().enumerate() {
+                        let changed = class_changed(class, &self.compvm_selections);
+                        let label = if changed {
+                            format!("{} \u{2022}", class.name)
+                        } else {
+                            class.name.to_string()
+                        };
+                        let mut button =
+                            egui::Button::new(egui::RichText::new(label).size(FONT_SIZE_NORMAL))
+                                .min_size(egui::vec2(104.0, 32.0));
+                        if index == self.compvm_class {
+                            button = button.fill(KBD_BG);
+                        }
+                        if ui.add(button).clicked() {
+                            self.compvm_class = index;
+                            self.compvm_guide = None;
+                        }
+                    }
+                    ui.add_space(12.0);
+                    ui.label(
+                        egui::RichText::new(format!("{selected_classes} class(es) selected"))
+                            .size(FONT_SIZE_SMALL)
+                            .color(if selected_classes == 0 { WARNING } else { FG_LIGHTER }),
+                    );
+                });
+            });
+
+        // ---- options + guide ----
+        let ctx = ui.ctx().clone();
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical()
+            .id_salt("compvm_options")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.columns(2, |cols| {
+                    let left = &mut cols[0];
+                    let class: &ClassDef =
+                        &CLASSES[self.compvm_class.min(CLASSES.len().saturating_sub(1))];
+                    let mut changed = false;
+
+                    for group in class.groups {
+                        egui::Frame::group(left.style())
+                            .fill(CODE_BG)
+                            .inner_margin(10.0)
+                            .show(left, |ui| {
+                                ui.label(
+                                    egui::RichText::new(group.title)
+                                        .strong()
+                                        .color(FG_DEFAULT),
+                                );
+                                ui.add_space(2.0);
+                                for option in group.options {
+                                    if !option.visible {
+                                        continue;
+                                    }
+                                    let mut checked = self
+                                        .compvm_selections
+                                        .get(option.key)
+                                        .copied()
+                                        .unwrap_or(option.default_checked);
+                                    let response = ui.add_enabled(
+                                        option.enabled,
+                                        egui::Checkbox::new(&mut checked, option.label),
+                                    );
+                                    if response.hovered() {
+                                        self.compvm_guide = Some(option.guide.to_string());
+                                    }
+                                    if response.changed() {
+                                        self.compvm_selections
+                                            .insert(option.key.to_string(), checked);
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        left.add_space(6.0);
+                    }
+
+                    if changed {
+                        self.save_compvm_settings();
+                    }
+
+                    // guide preview
+                    let class = &CLASSES[self.compvm_class.min(CLASSES.len().saturating_sub(1))];
+                    let guide = self.compvm_guide.clone().or_else(|| {
+                        class
+                            .groups
+                            .iter()
+                            .flat_map(|group| group.options.iter())
+                            .find(|option| option.visible && !option.guide.is_empty())
+                            .map(|option| option.guide.to_string())
+                    });
+                    let right = &mut cols[1];
+                    egui::Frame::group(right.style())
+                        .fill(CODE_BG)
+                        .inner_margin(10.0)
+                        .show(right, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Guide").strong().color(FG_DEFAULT),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(class.name)
+                                                .size(FONT_SIZE_SMALL)
+                                                .color(FG_MUTED),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            if let Some(stem) = guide {
+                                self.compvm_guide = Some(stem.clone());
+                                match self.compvm_texture(&ctx, &stem) {
+                                    Some(handle) => {
+                                        let width = ui.available_width().min(560.0);
+                                        let height = width * 9.0 / 16.0;
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(width, height),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().image(
+                                            handle.id(),
+                                            rect,
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            egui::Color32::WHITE,
+                                        );
+                                    }
+                                    None => {
+                                        ui.label(
+                                            egui::RichText::new("Preview unavailable")
+                                                .color(FG_LIGHTER),
+                                        );
+                                    }
+                                }
+                                ui.add_space(6.0);
+                                let caption = crate::core::compvm_data::all_options()
+                                    .find(|option| option.guide == stem.as_str())
+                                    .map(|option| option.label)
+                                    .unwrap_or("Preview");
+                                ui.label(
+                                    egui::RichText::new(caption)
+                                        .size(FONT_SIZE_NORMAL)
+                                        .color(FG_DEFAULT),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("Hover an option to see its guide image.")
+                                        .color(FG_MUTED),
+                                );
+                            }
+                        });
+                });
+            });
+    }
+
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         ui.add_space(20.0);
         ui.horizontal(|ui| {
@@ -1342,6 +1802,12 @@ impl App {
         self.matrix_selections = self.settings.active().map(|p| p.matrix_selections.clone()).unwrap_or_default();
         self.matrix_selections_simple = self.settings.active().map(|p| p.matrix_selections_simple.clone()).unwrap_or_default();
         self.load_order = self.settings.active().map(|p| p.addon_selections.clone()).unwrap_or_default();
+        self.compvm_selections = self.settings.active().map(|p| p.compvm_selections.clone()).unwrap_or_default();
+        if self.compvm_selections.is_empty() {
+            self.compvm_selections = crate::core::compvm_data::default_selections();
+        }
+        self.compvm_preload_room = self.settings.active().map(|p| p.compvm_preload_room).unwrap_or(true);
+        self.compvm_guide = None;
         self.load_addons();
         self.update_matrix();
     }
@@ -1742,6 +2208,9 @@ impl App {
             }
             ConfirmAction::Restore => {
                 self.start_restore();
+            }
+            ConfirmAction::UninstallCompVm => {
+                self.start_compvm_uninstall();
             }
             ConfirmAction::Unchecked => {}
         }

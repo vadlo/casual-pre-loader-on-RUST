@@ -30,6 +30,10 @@ pub struct Profile {
     pub fix_mdl_paths: bool,
     #[serde(default)]
     pub skip_quickprecache: bool,
+    #[serde(default)]
+    pub compvm_selections: BTreeMap<String, bool>,
+    #[serde(default = "default_true")]
+    pub compvm_preload_room: bool,
 }
 
 fn default_true() -> bool {
@@ -53,6 +57,8 @@ impl Default for Profile {
             disable_paint_colors: false,
             fix_mdl_paths: true,
             skip_quickprecache: false,
+            compvm_selections: BTreeMap::new(),
+            compvm_preload_room: true,
         }
     }
 }
@@ -306,6 +312,12 @@ fn parse_profile(v: &Value) -> Option<Profile> {
     }
     if let Some(v) = obj.get("skip_quickprecache").and_then(|v| v.as_bool()) {
         profile.skip_quickprecache = v;
+    }
+    if let Some(v) = obj.get("compvm_selections").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+        profile.compvm_selections = v;
+    }
+    if let Some(v) = obj.get("compvm_preload_room").and_then(|v| v.as_bool()) {
+        profile.compvm_preload_room = v;
     }
     Some(profile)
 }
