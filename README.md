@@ -83,8 +83,6 @@ via `include_dir` / `include_bytes!`, so the resulting `.exe` is fully self-cont
 
 Interface language: **Russian / English**, switchable at the top; saved as `language` (`ru` / `en`, Russian by default).
 
-**Laser Trail + full guide + screenshots:** [docs/laser-trail-guide.md](docs/laser-trail-guide.md).
-
 Sidebar nav **Particles / Addons / CompVM / Laser Trail / Settings**; profile selector + add; **Install** + **Restore**;
 - **ConflictMatrix**: per-mod rows, per-particle (or group, **Simple Mode** toggle) columns,
   Select-All per row, one-mod-per-column, saved selections, counts; **Deselect All**
@@ -106,3 +104,199 @@ derived from [CompVMInstaller](https://github.com/Yttrium-tYcLief/CompVMInstalle
 (GPL-3.0). Laser Trail editing logic and mod assets are derived from
 [vadlo/laser-trail_tf2](https://github.com/vadlo/laser-trail_tf2) v1.0.8 (based on
 `toon_rocket_trails`).
+
+---
+
+# Screenshots
+
+### Laser Trail
+
+![Вкладка Laser Trail](docs/screenshots/01-laser-trail.png)
+
+### Particles + generated Laser Trail + Particle Mods
+
+![Вкладка Particles](docs/screenshots/03-particles.png)
+
+### Addons / Load Order
+
+![Вкладка Addons и load order](docs/screenshots/04-addons-load-order.png)
+
+### CompVM
+
+![Вкладка CompVM](docs/screenshots/02-compvm.png)
+
+### Settings + Russian / English
+
+![Вкладка Settings](docs/screenshots/05-settings.png)
+
+---
+
+# Гайд по использованию приложения
+
+**Casual Preloader** — один self-contained `.exe` для Team Fortress 2. Release не открывает console window; assets, PCF, materials, CompVM и **Laser Trail** встроены в executable. Ничего кроме `.exe` копировать не нужно.
+
+Полный справочник **Laser Trail**, включая все параметры, troubleshooting и точные пути: [docs/laser-trail-guide.md](docs/laser-trail-guide.md).
+
+## Что умеет приложение
+
+### Casual preloader
+
+- Загрузка custom **particles, models, materials, animations, VGUI, skyboxes, sound, HUD/addons**.
+- Импорт **VPK / ZIP / folders**; drag & drop.
+- **Particle Selection**, conflict matrix, particle groups, Simple Mode, saved selections, conflict warnings.
+- **Addons**: enable/disable, load order, reorder, priority, conflicts, details, `mod.json`, export VPK, open folder, refresh, delete.
+- **Right-click context menus** для addons и particle mods.
+- **Profiles**, active profile, create/edit/delete, sourcemod, game directory.
+- **Install**, **Restore Game Files**, **Uninstall**.
+- **First-time Setup**, auto-detect Team Fortress 2, import previous userdata.
+- **Update checks**, recommended mods, launch-option reminders.
+- **Settings**: console on startup, updates, paints, broken models, QuickPrecache, profiles.
+
+### Laser Trail
+
+Generated **`lasertrail`** addon, встроенные assets официального `vadlo/laser-trail_tf2` v1.0.8.
+
+- **Thickness** — текущая widest halo; proportional core + halo.
+- **Trail length** — currently applied lifetime; min/max ratio сохраняется.
+- **Brightness / glow** — currently applied core brightness; halo; clamp.
+- **Density** — emission rate; automatic `max_particles`.
+- **Colour** + presets; `Color Random`; lighter core / shaded halo.
+- **Currently applied in PCF**, **Preview**, **Layers**.
+- Five `laser_*`: `laser_core_purple`, `laser_halo1_purple`, `laser_halo2_purple`, `laser_halo3_purple`, `laser_halo4_purple`.
+- **Apply** writes both `rockettrail.pcf`, `rockettrail_dx80.pcf`.
+- `halloween.pcf`; airstrike / halloween references to `laser_*`.
+- **Reload**, **Reset sliders**, **Restore Original**, **Uninstall**, **Open Folder**.
+- **Install after applying**; addon automatically at **top of load order**; normal **Install**.
+- **Particles** generated Laser Trail block.
+- **PCFs** processed into `tf2_misc_dir.vpk`; **materials** packaged in `_casual_preloader_*`.
+- No `.bak`; no external `K:\preloud\custom\trails`; no separate `laser-trail-gui.exe`.
+
+### CompVM
+
+- Nine classes: **Scout, Sniper, Soldier, Demoman, Medic, Heavy, Pyro, Spy, Engineer**.
+- Hide viewmodels + animations; weapon/group/class-specific options.
+- Guide previews; per-profile saved selections.
+- `compviewmodels`; generated viewmodels; hidden options preserved.
+- **Install preload map**; `preload_room.bsp`; `map_background preload_room; wait 10; disconnect`.
+- **Install after generating**; **Install Viewmodels**; **Uninstall**; `compviewmodels` at top of load order.
+
+### Localization
+
+- **Русский / English** switch at the top.
+- Russian by default; English switch restores original interface.
+- Labels, buttons, menus, CompVM, Laser Trail, confirmations, progress, status.
+- Saved `language` (`ru` / `en`).
+- Technical names, paths, commands, addon names and backend errors are not corrupted.
+
+## Пошаговая инструкция
+
+### 1. Запуск
+
+**Готовый Windows single-exe:** запустить `casual-preloader.exe`.
+
+**Сборка:**
+
+```powershell
+git clone https://github.com/vadlo/casual-pre-loader-on-RUST.git
+cd casual-pre-loader-on-RUST
+cargo build --release
+```
+
+Cargo output: `target\release\casual-preloader-rs.exe`.
+
+### 2. Первый запуск
+
+1. Выбрать **Русский** или **English**.
+2. **First Time Setup**.
+3. Указать папку `Team Fortress 2\tf`, где есть `gameinfo.txt`.
+4. Обычно:
+
+```text
+Steam\steamapps\common\Team Fortress 2\tf
+```
+
+5. **Auto-Detect TF2 Installation** или **Browse**.
+6. **Finish Setup**.
+7. По желанию создать / выбрать profile.
+
+### 3. Базовый preload
+
+1. Добавить моды: drag & drop / VPK / ZIP / folder или generated addon.
+2. **Particles**: выбрать particle effects и resolve conflicts.
+3. **Addons**: enable addon; set **load order**; поставить нужный мод выше конфликтующих; сохранить profile.
+4. Нажать **Install**.
+5. Полностью перезапустить TF2.
+6. Дождаться generated preload, `map itemtest`, `wait`, `disconnect`, `map_background preload_room` (если CompVM).
+7. Зайти на **Casual server**.
+
+**Обязательно добавить в Steam → Team Fortress 2 → Properties → Launch Options:**
+
+```text
++exec w/config.cfg
+```
+
+Без `+exec w/config.cfg` generated preload config не выполнится.
+
+### 4. Laser Trail
+
+1. Sidebar → **Laser Trail**.
+2. Проверить **Currently applied in PCF**.
+3. Настроить thickness, length, brightness, density, colour.
+4. Проверить Preview / Layers.
+5. Оставить **Install after applying**.
+6. Нажать **Apply**.
+7. Дождаться Install.
+8. Проверить **Particles → Laser Trail**.
+9. Проверить **Addons → Laser Trail enabled + top of load order**.
+10. Если auto-install выключен — **Install**.
+11. `+exec w/config.cfg`.
+
+Smoke test:
+
+```text
+map itemtest
+join_class soldier
+slot1
+shoot rocket
+check Laser Trail
+```
+
+**Reset sliders** — только вернуть ползунки к PCF.
+**Reload** — перечитать saved PCF.
+**Restore Original** — restore embedded `rockettrail.pcf` + `rockettrail_dx80.pcf`.
+**Uninstall** — remove generated addon + rebuild.
+
+### 5. Particles
+
+- `rockettrail`, `rockettrail_dx80`, `halloween` для Laser Trail.
+- Separate Particle Mods требуют `mods/particles/<mod>/actual_particles`.
+- **Simple Mode** или per-particle conflicts.
+- Conflicts resolve постановкой нужного мода **higher in load order**.
+
+### 6. CompVM
+
+1. **CompVM**.
+2. Выбрать class + hide options.
+3. **Install preload map**.
+4. **Install after generating**.
+5. **Install Viewmodels**.
+6. `+exec w/config.cfg`.
+7. **Uninstall**.
+
+### 7. Restore
+
+- **Laser Trail → Restore Original / Uninstall**.
+- **Settings → Restore Game Files**.
+- **Restore / Uninstall** для preloader-generated output.
+- **Steam → Verify integrity of game files** если output + cleanup failed.
+
+## Troubleshooting
+
+- **+exec w/config.cfg** отсутствует → trails / CompVM не preload.
+- **No game directory** → проверить `tf\gameinfo.txt`.
+- **Please close Team Fortress 2** → закрыть TF2.
+- **No particle mods** → нет Particle Mods; Laser Trail отдельным pack не обязателен.
+- **Particles не видит Laser Trail** → Apply + check `rockettrail.pcf`, `rockettrail_dx80.pcf`, refresh, Addons enabled.
+- **Trails не рендерятся** → restart, launch option, load order conflicts, test Soldier + Rocket, Restore Original, console log + screenshot.
+- **No laser_* particle systems** → Restore Original / проверить PCF.
+- **Installation failed** → log, verify game files, check other output locks.
