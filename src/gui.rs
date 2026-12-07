@@ -1440,10 +1440,52 @@ impl App {
         self.save_settings();
     }
 
+    fn laser_trail_generated(&self) -> bool {
+        let particles = self
+            .config
+            .addons_dir
+            .join(lasertrail::ADDON_FOLDER)
+            .join("particles");
+        particles.join("rockettrail.pcf").is_file()
+            && particles.join("rockettrail_dx80.pcf").is_file()
+    }
+
     fn conflict_matrix_ui(&mut self, ui: &mut egui::Ui) {
         let mods: Vec<String> = self.mod_particles.keys().cloned().collect();
+        let laser_trail = self.laser_trail_generated();
+
+        if laser_trail {
+            egui::Frame::group(ui.style())
+                .fill(CODE_BG)
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(i18n::tr("Laser Trail"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(i18n::tr("Open Laser Trail")).clicked() {
+                                self.page = Page::LaserTrail;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(i18n::tr("Generated addon patches rockettrail.pcf, rockettrail_dx80.pcf and halloween.pcf."));
+                    let layers = self
+                        .laser_state
+                        .as_ref()
+                        .map(|state| state.layers.len())
+                        .unwrap_or(5);
+                    ui.label(i18n::trf(
+                        "{layers} laser_* layers; halo + core trail effects.",
+                        &[("layers", layers.to_string())],
+                    ));
+                });
+            ui.add_space(8.0);
+        }
+
         if mods.is_empty() {
-            ui.label(i18n::tr("No particle mods. Drop a VPK, ZIP, or folder here!"));
+            if !laser_trail {
+                ui.label(i18n::tr("No particle mods. Drop a VPK, ZIP, or folder here!"));
+            }
             return;
         }
         let columns: Vec<String> = if self.simple_particle_mode {
