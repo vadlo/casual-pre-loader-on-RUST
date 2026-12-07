@@ -10,6 +10,7 @@ use crate::core::config::Config;
 use crate::core::conflicts::{detect_addon_overwrites, scan_for_legacy_conflicts};
 use crate::core::constants::*;
 use crate::core::install::{InstallOptions, InstallService};
+use crate::core::lasertrail;
 use crate::core::particle_splits::migrate_old_particle_files;
 use crate::core::particles::{calculate_particle_availability, expand_group_selections, prune_selections};
 use crate::core::pcf_path_walk::{apply_particle_selections, get_mod_particles};
@@ -44,6 +45,7 @@ enum Page {
     Particles,
     Addons,
     CompVM,
+    LaserTrail,
     Settings,
 }
 
@@ -64,6 +66,8 @@ enum ConfirmAction {
     NoAddonsSelected,
     Restore,
     UninstallCompVm,
+    ResetLaserTrail,
+    UninstallLaserTrail,
     Unchecked, // generic
 }
 
@@ -73,12 +77,20 @@ enum CompVmOutcome {
     Uninstalled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaserOutcome {
+    Applied(usize),
+    Reset,
+    Uninstalled,
+}
+
 enum Message {
     Progress(i32, String),
     Finished,
     Error(String),
     Success(String, bool /*is_uninstall*/),
     CompVmDone(Result<CompVmOutcome, String>),
+    LaserDone(Result<LaserOutcome, String>),
 }
 
 pub struct App {
@@ -173,6 +185,17 @@ pub struct App {
     compvm_guide: Option<String>,
     compvm_auto_install: bool,
     compvm_textures: HashMap<String, egui::TextureHandle>,
+
+    // Laser Trail tab
+    laser_state: Option<lasertrail::State>,
+    laser_error: Option<String>,
+    laser_scale: f32,
+    laser_lifetime: f32,
+    laser_rate: f32,
+    laser_alpha: f32,
+    laser_color: [u8; 3],
+    laser_auto_install: bool,
+    laser_status: String,
 }
 
 impl App {
@@ -190,6 +213,32 @@ impl App {
             compvm_selections = crate::core::compvm_data::default_selections();
         }
         let compvm_preload_room = settings.active().map(|p| p.compvm_preload_room).unwrap_or(true);
+
+        let mut laser_state = None;
+        let mut laser_error = None;
+        let mut laser_lifetime = 2.4;
+        let mut laser_rate = 32.0;
+        let mut laser_color = [150u8, 60, 255];
+        match lasertrail::load_state_from_addon(&config.addons_dir) {
+            Ok(state) if !state.layers.is_empty() => {
+                laser_lifetime = state.lifetime_max;
+                laser_rate = state.rate;
+                laser_color = state.base_color;
+                laser_state = Some(state);
+            }
+            Ok(_) => {
+                laser_error = Some(
+                    "No laser_* particle systems were found in the bundled rockettrail.pcf."
+                        .to_string(),
+                );
+            }
+            Err(error) => laser_error = Some(error),
+        }
+        let laser_status = if laser_error.is_some() {
+            String::new()
+        } else {
+            "Bundled laser trail loaded. Move a slider, then Apply.".to_string()
+        };
         let mod_urls = load_mod_urls(&config);
 
         App {
@@ -255,6 +304,15 @@ impl App {
             compvm_guide: None,
             compvm_auto_install: true,
             compvm_textures: HashMap::new(),
+            laser_state,
+            laser_error,
+            laser_scale: 1.0,
+            laser_lifetime,
+            laser_rate,
+            laser_alpha: 1.0,
+            laser_color,
+            laser_auto_install: true,
+            laser_status,
         }
     }
 
@@ -560,6 +618,125 @@ impl App {
         });
     }
 
+    // ---------- laser trail ----------
+
+    fn reload_laser_state(&mut self) {
+        match lasertrail::load_state_from_addon(&self.config.addons_dir) {
+            Ok(state) if !state.layers.is_empty() => {
+                self.laser_lifetime = state.lifetime_max;
+                self.laser_rate = state.rate;
+                self.laser_color = state.base_color;
+                self.laser_scale = 1.0;
+                self.laser_alpha = 1.0;
+                self.laser_state = Some(state);
+                self.laser_error = None;
+            }
+            Ok(_) => {
+                self.laser_state = None;
+                self.laser_error = Some(
+                    "No laser_* particle systems were found in rockettrail.pcf.".to_string(),
+                );
+            }
+            Err(error) => {
+                self.laser_state = None;
+                self.laser_error = Some(error);
+            }
+        }
+    }
+
+    fn laser_edit(&self) -> Option<lasertrail::Edit> {
+        let state = self.laser_state.as_ref()?;
+        Some(lasertrail::Edit {
+            scale: self.laser_scale,
+            lifetime_max: self.laser_lifetime,
+            rate: self.laser_rate,
+            alpha_scale: self.laser_alpha,
+            color: self.laser_color,
+            change_scale: (self.laser_scale - 1.0).abs() > 1e-4,
+            change_lifetime: (self.laser_lifetime - state.lifetime_max).abs() > 1e-4,
+            change_rate: (self.laser_rate - state.rate).abs() > 1e-4,
+            change_alpha: (self.laser_alpha - 1.0).abs() > 1e-4,
+            change_color: self.laser_color != state.base_color,
+        })
+    }
+
+    fn start_laser_apply(&mut self) {
+        if self.processing {
+            return;
+        }
+        let Some(edit) = self.laser_edit() else {
+            self.laser_status = "Laser trail files are not loaded.".to_string();
+            return;
+        };
+        if edit.is_empty() {
+            self.laser_status = "No changes — move a slider first.".to_string();
+            return;
+        }
+        let config = self.config.clone();
+        let (tx, rx) = channel::<Message>();
+        self.progress_rx = Some(rx);
+        self.processing = true;
+        self.progress = 0;
+        self.progress_title = "Applying laser trail...".to_string();
+        self.progress_message = "Writing particle files...".to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(Message::Progress(40, "Writing particle files...".to_string()));
+            let result = lasertrail::apply_edits(&config.addons_dir, &edit)
+                .map(|report| LaserOutcome::Applied(report.layers));
+            let _ = tx.send(Message::LaserDone(result));
+        });
+    }
+
+    fn start_laser_reset(&mut self) {
+        if self.processing {
+            return;
+        }
+        let config = self.config.clone();
+        let (tx, rx) = channel::<Message>();
+        self.progress_rx = Some(rx);
+        self.processing = true;
+        self.progress = 0;
+        self.progress_title = "Restoring laser trail...".to_string();
+        self.progress_message = "Restoring the original particle files...".to_string();
+        std::thread::spawn(move || {
+            let result = lasertrail::reset_to_original(&config.addons_dir)
+                .map(|_| LaserOutcome::Reset);
+            let _ = tx.send(Message::LaserDone(result));
+        });
+    }
+
+    fn start_laser_uninstall(&mut self) {
+        if self.processing {
+            return;
+        }
+        let config = self.config.clone();
+        let (tx, rx) = channel::<Message>();
+        self.progress_rx = Some(rx);
+        self.processing = true;
+        self.progress = 0;
+        self.progress_title = "Removing laser trail...".to_string();
+        self.progress_message = "Removing the generated addon...".to_string();
+        std::thread::spawn(move || {
+            let result = lasertrail::remove_addon(&config.addons_dir)
+                .map(|_| LaserOutcome::Uninstalled);
+            let _ = tx.send(Message::LaserDone(result));
+        });
+    }
+
+    fn register_laser_addon(&mut self) {
+        self.load_addons();
+        let display = self
+            .addon_name_mapping
+            .iter()
+            .find(|(_, folder)| folder.as_str() == lasertrail::ADDON_FOLDER)
+            .map(|(name, _)| name.clone())
+            .unwrap_or_else(|| lasertrail::ADDON_NAME.to_string());
+        self.load_order
+            .retain(|name| name != &display && name != lasertrail::ADDON_FOLDER);
+        self.load_order.insert(0, display);
+        self.set_addon_selections_from_load_order();
+    }
+
     fn start_restore(&mut self) {
         let tf_path = self.tf_path.clone();
         if tf_path.as_os_str().is_empty() {
@@ -661,6 +838,67 @@ impl App {
                         }
                     }
                 }
+                Message::LaserDone(result) => {
+                    self.processing = false;
+                    self.progress_rx = None;
+                    match result {
+                        Ok(LaserOutcome::Uninstalled) => {
+                            let display = self
+                                .addon_name_mapping
+                                .iter()
+                                .find(|(_, folder)| folder.as_str() == lasertrail::ADDON_FOLDER)
+                                .map(|(name, _)| name.clone())
+                                .unwrap_or_else(|| lasertrail::ADDON_NAME.to_string());
+                            self.load_addons();
+                            self.load_order.retain(|name| {
+                                name != &display && name != lasertrail::ADDON_FOLDER
+                            });
+                            self.set_addon_selections_from_load_order();
+                            self.reload_laser_state();
+                            self.laser_status = "Removed the generated laser trail addon.".to_string();
+                            if self.laser_auto_install {
+                                self.do_install(self.get_selected_addons_for_install());
+                            } else {
+                                self.message_popup = Some((
+                                    "Laser Trail removed".to_string(),
+                                    "The 'Laser Trail' addon was removed.\n\nClick Install to rebuild the preloader without it."
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                        Ok(outcome) => {
+                            self.reload_laser_state();
+                            self.register_laser_addon();
+                            match outcome {
+                                LaserOutcome::Applied(layers) => {
+                                    self.laser_status =
+                                        format!("Applied to {layers} laser layers.");
+                                }
+                                LaserOutcome::Reset => {
+                                    self.laser_status =
+                                        "Restored the original laser trail values.".to_string();
+                                }
+                                LaserOutcome::Uninstalled => unreachable!(),
+                            }
+                            if self.laser_auto_install {
+                                self.start_install();
+                            } else {
+                                self.message_popup = Some((
+                                    "Laser Trail ready".to_string(),
+                                    format!(
+                                        "The '{}' addon is now at the top of the preloader load order.\n\nClick Install to pack and install it.",
+                                        lasertrail::ADDON_NAME
+                                    ),
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            self.laser_status = error.clone();
+                            self.message_popup =
+                                Some(("Laser Trail failed".to_string(), error));
+                        }
+                    }
+                }
                 Message::Error(msg) => {
                     self.message_popup = Some(("Error".to_string(), msg));
                 }
@@ -719,6 +957,42 @@ impl App {
         });
         // rescan after
     }
+}
+
+/// Stacked halo bands around a lighter core, matching the in-game rope layers.
+fn draw_laser_beam(ui: &mut egui::Ui, rgb: [u8; 3], core: f32, halo: f32) {
+    let width = ui.available_width().max(240.0);
+    let (response, painter) =
+        ui.allocate_painter(egui::vec2(width, 140.0), egui::Sense::hover());
+    let rect = response.rect;
+    painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(14, 14, 18));
+    let center = rect.center();
+    let ppu = (rect.height() * 0.44) / halo.max(0.01);
+    for (k, alpha) in [
+        (1.00f32, 0.09f32),
+        (0.70, 0.18),
+        (0.50, 0.35),
+        (0.33, 0.55),
+    ] {
+        let height = halo * k * ppu;
+        let color = egui::Color32::from_rgba_unmultiplied(
+            rgb[0],
+            rgb[1],
+            rgb[2],
+            (alpha * 255.0) as u8,
+        );
+        painter.rect_filled(
+            egui::Rect::from_center_size(center, egui::vec2(rect.width(), 2.0 * height)),
+            0.0,
+            color,
+        );
+    }
+    let core_color = lasertrail::shade(rgb, "core");
+    painter.rect_filled(
+        egui::Rect::from_center_size(center, egui::vec2(rect.width(), 2.0 * core * ppu)),
+        0.0,
+        egui::Color32::from_rgb(core_color[0], core_color[1], core_color[2]),
+    );
 }
 
 pub fn run(config: Config) -> Result<(), String> {
@@ -841,6 +1115,7 @@ impl eframe::App for App {
                 ("Particles", Page::Particles, "\u{25C6}"),
                 ("Addons", Page::Addons, "\u{25C7}"),
                 ("CompVM", Page::CompVM, "\u{25B8}"),
+                ("Laser Trail", Page::LaserTrail, "\u{2726}"),
                 ("Settings", Page::Settings, "\u{2699}"),
             ] {
                 let selected = self.page == page;
@@ -892,6 +1167,7 @@ impl eframe::App for App {
                 Page::Particles => self.particles_page(ui),
                 Page::Addons => self.addons_page(ui),
                 Page::CompVM => self.compvm_page(ui),
+                Page::LaserTrail => self.laser_page(ui),
                 Page::Settings => self.settings_page(ui),
             }
         });
@@ -1666,6 +1942,357 @@ impl App {
             });
     }
 
+    fn laser_page(&mut self, ui: &mut egui::Ui) {
+        // ---- bottom action bar ----
+        egui::Panel::bottom("laser_bottom_bar").show(ui, |ui| {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                let mut auto = self.laser_auto_install;
+                if ui
+                    .checkbox(&mut auto, "Install after applying")
+                    .on_hover_text(
+                        "Automatically pack the Laser Trail addon into the preloader VPK\n\
+                         and add it to the top of the load order.",
+                    )
+                    .changed()
+                {
+                    self.laser_auto_install = auto;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(20.0);
+                    let apply = egui::Button::new(
+                        egui::RichText::new("Apply")
+                            .strong()
+                            .size(FONT_SIZE_NORMAL)
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(PRIMARY)
+                    .min_size(egui::vec2(180.0, 34.0));
+                    if ui
+                        .add_enabled(!self.processing && self.laser_state.is_some(), apply)
+                        .clicked()
+                    {
+                        self.start_laser_apply();
+                    }
+                    let uninstall = egui::Button::new("Uninstall").min_size(egui::vec2(110.0, 34.0));
+                    if ui.add_enabled(!self.processing, uninstall).clicked() {
+                        self.confirm = Some(ConfirmDialog {
+                            title: "Uninstall Laser Trail".to_string(),
+                            message: "Remove the generated laser trail addon and rebuild the preloader without it?"
+                                .to_string(),
+                            action: ConfirmAction::UninstallLaserTrail,
+                        });
+                    }
+                    let reset = egui::Button::new("Restore Original").min_size(egui::vec2(140.0, 34.0));
+                    if ui.add_enabled(!self.processing, reset).clicked() {
+                        self.confirm = Some(ConfirmDialog {
+                            title: "Restore Original Laser Trail".to_string(),
+                            message: "Restore the bundled rockettrail.pcf files and discard every \
+                                      thickness/length/brightness/colour change?"
+                                .to_string(),
+                            action: ConfirmAction::ResetLaserTrail,
+                        });
+                    }
+                    if ui
+                        .add_enabled(!self.processing, egui::Button::new("Reload"))
+                        .clicked()
+                    {
+                        self.reload_laser_state();
+                        self.laser_status = "Reloaded from the addon.".to_string();
+                    }
+                    if ui
+                        .add_enabled(!self.processing, egui::Button::new("Open Folder"))
+                        .clicked()
+                    {
+                        match lasertrail::ensure_addon(&self.config.addons_dir) {
+                            Ok(dir) => {
+                                let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                            }
+                            Err(error) => self.laser_status = error,
+                        }
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                let color = if self.laser_error.is_some() { DANGER } else { FG_MUTED };
+                ui.label(
+                    egui::RichText::new(&self.laser_status)
+                        .size(FONT_SIZE_SMALL)
+                        .color(color),
+                );
+            });
+            ui.add_space(8.0);
+        });
+
+        // ---- header ----
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            ui.heading(
+                egui::RichText::new("Laser Trail")
+                    .size(FONT_SIZE_HEADER)
+                    .strong()
+                    .color(FG_DEFAULT),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            ui.label(
+                egui::RichText::new(
+                    "Tune the laser projectile trails from laser-trail_tf2. The result is written to a normal \
+                     preloader addon and installed at the top of the load order.",
+                )
+                .size(FONT_SIZE_SMALL)
+                .color(FG_MUTED),
+            );
+        });
+        ui.add_space(10.0);
+
+        if let Some(error) = &self.laser_error {
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                ui.label(egui::RichText::new(error).color(DANGER));
+            });
+            return;
+        }
+        let Some(state) = self.laser_state.clone() else {
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                ui.label(egui::RichText::new("Laser trail files are not loaded.").color(WARNING));
+            });
+            return;
+        };
+
+        egui::ScrollArea::vertical()
+            .id_salt("laser_scroll")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(760.0);
+
+                        // ---- thickness ----
+                        ui.add_space(6.0);
+                        ui.heading("Beam thickness");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Slider::new(&mut self.laser_scale, 0.25..=2.0)
+                                    .step_by(0.01)
+                                    .fixed_decimals(2)
+                                    .text("×"),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut self.laser_scale)
+                                    .speed(0.01)
+                                    .range(0.25..=2.0)
+                                    .fixed_decimals(2),
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "core {:.2} → {:.2}     halo {:.2} → {:.2}",
+                                state.core_radius,
+                                state.core_radius * self.laser_scale,
+                                state.widest_radius,
+                                state.widest_radius * self.laser_scale
+                            ))
+                            .color(FG_MUTED),
+                        );
+
+                        // ---- length ----
+                        ui.add_space(10.0);
+                        ui.heading("Trail length");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Slider::new(&mut self.laser_lifetime, 0.5..=5.0)
+                                    .step_by(0.05)
+                                    .fixed_decimals(2)
+                                    .text("s"),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut self.laser_lifetime)
+                                    .speed(0.05)
+                                    .range(0.5..=5.0)
+                                    .fixed_decimals(2)
+                                    .suffix(" s"),
+                            );
+                        });
+                        let ratio = if state.lifetime_max > 0.0 {
+                            (state.lifetime_min / state.lifetime_max).clamp(0.5, 1.0)
+                        } else {
+                            1.0 / 1.2
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "tail ≈ {:.0} units ({:.0} m); lifetime {:.2}–{:.2} s at ~{:.0} u/s",
+                                self.laser_lifetime * lasertrail::ROCKET_SPEED,
+                                self.laser_lifetime * lasertrail::ROCKET_SPEED / 39.37,
+                                self.laser_lifetime * ratio,
+                                self.laser_lifetime,
+                                lasertrail::ROCKET_SPEED
+                            ))
+                            .color(FG_MUTED),
+                        );
+
+                        // ---- brightness ----
+                        ui.add_space(10.0);
+                        ui.heading("Brightness / glow");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Slider::new(&mut self.laser_alpha, 0.2..=1.5)
+                                    .step_by(0.01)
+                                    .fixed_decimals(2)
+                                    .text("×"),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut self.laser_alpha)
+                                    .speed(0.01)
+                                    .range(0.2..=1.5)
+                                    .fixed_decimals(2),
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "core {:.2} → {:.2}     halo {:.2} → {:.2}",
+                                state.core_alpha,
+                                (state.core_alpha * self.laser_alpha).min(1.0),
+                                state.halo_alpha,
+                                (state.halo_alpha * self.laser_alpha).min(1.0)
+                            ))
+                            .color(FG_MUTED),
+                        );
+
+                        // ---- density ----
+                        ui.add_space(10.0);
+                        ui.heading("Density (jitter)");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Slider::new(&mut self.laser_rate, 8.0..=128.0)
+                                    .step_by(1.0)
+                                    .fixed_decimals(0)
+                                    .text("particles/s"),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut self.laser_rate)
+                                    .speed(1.0)
+                                    .range(8.0..=128.0)
+                                    .fixed_decimals(0),
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "currently {:.0}; lower is smoother, higher follows the path more closely (default 32)",
+                                state.rate
+                            ))
+                            .color(FG_MUTED),
+                        );
+
+                        // ---- colour ----
+                        ui.add_space(10.0);
+                        ui.heading("Colour");
+                        ui.horizontal(|ui| {
+                            ui.color_edit_button_srgb(&mut self.laser_color);
+                            ui.label(format!(
+                                "#{:02X}{:02X}{:02X}",
+                                self.laser_color[0], self.laser_color[1], self.laser_color[2]
+                            ));
+                            if ui.button("as in file").clicked() {
+                                self.laser_color = state.base_color;
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            for (name, rgb) in [
+                                ("Red", [255u8, 60, 60]),
+                                ("Blue", [60, 140, 255]),
+                                ("Green", [80, 255, 120]),
+                                ("Cyan", [60, 240, 255]),
+                                ("Orange", [255, 150, 50]),
+                                ("Purple", [150, 60, 255]),
+                                ("White", [235, 240, 255]),
+                            ] {
+                                if ui
+                                    .selectable_label(self.laser_color == rgb, name)
+                                    .clicked()
+                                {
+                                    self.laser_color = rgb;
+                                }
+                            }
+                        });
+
+                        // ---- preview ----
+                        ui.add_space(10.0);
+                        ui.heading("Preview");
+                        draw_laser_beam(
+                            ui,
+                            self.laser_color,
+                            state.core_radius * self.laser_scale,
+                            state.widest_radius * self.laser_scale,
+                        );
+
+                        // ---- layers ----
+                        ui.add_space(10.0);
+                        egui::CollapsingHeader::new("Layers")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                egui::Grid::new("laser_layers")
+                                    .num_columns(5)
+                                    .striped(true)
+                                    .spacing([18.0, 4.0])
+                                    .show(ui, |ui| {
+                                        ui.strong("Layer");
+                                        ui.strong("Radius");
+                                        ui.strong("Becomes");
+                                        ui.strong("Alpha");
+                                        ui.strong("Max");
+                                        ui.end_row();
+                                        for layer in &state.layers {
+                                            ui.label(&layer.name);
+                                            ui.label(format!("{:.2}", layer.radius));
+                                            ui.label(format!(
+                                                "{:.2}",
+                                                layer.radius * self.laser_scale
+                                            ));
+                                            ui.label(format!(
+                                                "{:.2} → {:.2}",
+                                                layer.alpha_start, layer.alpha_end
+                                            ));
+                                            ui.label(format!("{}", layer.max_particles));
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Reset sliders").clicked() {
+                                self.laser_scale = 1.0;
+                                self.laser_alpha = 1.0;
+                                self.laser_lifetime = state.lifetime_max;
+                                self.laser_rate = state.rate;
+                                self.laser_color = state.base_color;
+                                self.laser_status =
+                                    "Sliders reset to the current file values.".to_string();
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Addon folder: {}",
+                                    self.config
+                                        .addons_dir
+                                        .join(lasertrail::ADDON_FOLDER)
+                                        .display()
+                                ))
+                                .size(FONT_SIZE_SMALL)
+                                .color(FG_LIGHTER),
+                            );
+                        });
+                        ui.add_space(20.0);
+                    });
+                });
+            });
+    }
+
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         ui.add_space(20.0);
         ui.horizontal(|ui| {
@@ -2211,6 +2838,12 @@ impl App {
             }
             ConfirmAction::UninstallCompVm => {
                 self.start_compvm_uninstall();
+            }
+            ConfirmAction::ResetLaserTrail => {
+                self.start_laser_reset();
+            }
+            ConfirmAction::UninstallLaserTrail => {
+                self.start_laser_uninstall();
             }
             ConfirmAction::Unchecked => {}
         }

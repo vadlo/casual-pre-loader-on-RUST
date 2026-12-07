@@ -56,3 +56,5 @@ pub mod decal_merge;
 pub mod compvm;
 pub mod compvm_data;
 
+pub mod lasertrail;
+

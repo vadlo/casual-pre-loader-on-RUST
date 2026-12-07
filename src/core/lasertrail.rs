@@ -1,0 +1,914 @@
+//! `core.lasertrail` — Laser Trail editor and addon generator.
+//!
+//! Port of the upstream `vadlo/laser-trail_tf2` GUI (`gui/src/editor.rs` +
+//! `gui/src/main.rs`, mod v1.0.8). The original app edits a loose mod folder in
+//! place; here the pristine assets are embedded in the preloader and written to
+//! a normal `lasertrail` addon, so the result is packed and preloaded by the
+//! usual install pipeline.
+//!
+//! PCF handling intentionally mirrors the upstream implementation:
+//! * every `DmeParticleSystemDefinition` whose name starts with `laser` is a
+//!   layer;
+//! * thickness scales `radius`/`Radius Random`;
+//! * length changes `Lifetime Random` while keeping its min/max ratio;
+//! * brightness scales `Alpha Fade and Decay.start_alpha`;
+//! * density changes `emission_rate` and grows `max_particles` when needed;
+//! * colour is written to the system colour and `Color Random`, with the core
+//!   layer shaded lighter than the halo layers.
+
+use std::path::{Path, PathBuf};
+
+use super::pcf::{AttrValue, PcfFile};
+
+pub const EMBEDDED: include_dir::Dir<'_> =
+    include_dir::include_dir!("$CARGO_MANIFEST_DIR/assets/lasertrail");
+
+/// Folder name under `config.addons_dir`.
+pub const ADDON_FOLDER: &str = "lasertrail";
+pub const ADDON_NAME: &str = "Laser Trail";
+pub const ADDON_TYPE: &str = "Misc";
+
+/// Rockets travel at roughly this speed; used for the length estimate.
+pub const ROCKET_SPEED: f32 = 1100.0;
+
+/// PCFs edited by the original app.
+pub const PCF_FILES: [&str; 2] = ["rockettrail.pcf", "rockettrail_dx80.pcf"];
+
+// ---------------------------------------------------------------------------
+// attribute helpers
+// ---------------------------------------------------------------------------
+
+fn attr<'a>(p: &'a PcfFile, elem: usize, name: &str) -> Option<&'a AttrValue> {
+    p.elements.get(elem)?.attributes.get(name.as_bytes())
+}
+
+pub fn get_float(p: &PcfFile, elem: usize, name: &str) -> Option<f32> {
+    match attr(p, elem, name) {
+        Some(AttrValue::Float(x)) | Some(AttrValue::Time(x)) => Some(*x),
+        _ => None,
+    }
+}
+
+pub fn get_int(p: &PcfFile, elem: usize, name: &str) -> Option<i32> {
+    match attr(p, elem, name) {
+        Some(AttrValue::Integer(x)) => Some(*x),
+        _ => None,
+    }
+}
+
+pub fn get_str<'a>(p: &'a PcfFile, elem: usize, name: &str) -> Option<&'a [u8]> {
+    match attr(p, elem, name) {
+        Some(AttrValue::String(s)) => Some(s.as_slice()),
+        _ => None,
+    }
+}
+
+pub fn get_color(p: &PcfFile, elem: usize, name: &str) -> Option<[u8; 4]> {
+    match attr(p, elem, name) {
+        Some(AttrValue::Color(c)) => Some(*c),
+        _ => None,
+    }
+}
+
+pub fn element_array(p: &PcfFile, elem: usize, name: &str) -> Vec<u32> {
+    match attr(p, elem, name) {
+        Some(AttrValue::ElementArray(items)) => items.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn set_float(p: &mut PcfFile, elem: usize, name: &str, value: f32) {
+    p.set_attribute_value(elem, name, AttrValue::Float(value));
+}
+
+fn set_int(p: &mut PcfFile, elem: usize, name: &str, value: i32) {
+    p.set_attribute_value(elem, name, AttrValue::Integer(value));
+}
+
+fn set_color(p: &mut PcfFile, elem: usize, name: &str, value: [u8; 4]) {
+    p.set_attribute_value(elem, name, AttrValue::Color(value));
+}
+
+// ---------------------------------------------------------------------------
+// laser layer discovery
+// ---------------------------------------------------------------------------
+
+pub fn child_index(p: &PcfFile, sys: usize, list: &str, fn_name: &str) -> Option<usize> {
+    for i in element_array(p, sys, list) {
+        if get_str(p, i as usize, "functionName") == Some(fn_name.as_bytes()) {
+            return Some(i as usize);
+        }
+    }
+    None
+}
+
+pub fn laser_systems(p: &PcfFile) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (i, e) in p.elements.iter().enumerate() {
+        if p.type_name(e) == b"DmeParticleSystemDefinition" && e.element_name.starts_with(b"laser") {
+            out.push(i);
+        }
+    }
+    out
+}
+
+pub fn layer_of(name: &[u8]) -> &'static str {
+    let n = String::from_utf8_lossy(name).to_lowercase();
+    if n.contains("core") {
+        "core"
+    } else if n.contains("halo4") {
+        "halo4"
+    } else if n.contains("halo3") {
+        "halo3"
+    } else if n.contains("halo2") {
+        "halo2"
+    } else if n.contains("halo1") {
+        "halo1"
+    } else if n.contains("glow") {
+        "glow"
+    } else {
+        "trail"
+    }
+}
+
+/// Halo layers keep the requested colour; inner layers are mixed towards white
+/// so the core looks brighter than the surrounding glow.
+pub fn shade(rgb: [u8; 3], layer: &str) -> [u8; 4] {
+    let f = match layer {
+        "core" => 0.60,
+        "halo1" | "glow" => 0.25,
+        "halo2" => 0.12,
+        _ => 0.0,
+    };
+    let mix = |c: u8| -> u8 { (c as f32 + (255.0 - c as f32) * f).round() as u8 };
+    [mix(rgb[0]), mix(rgb[1]), mix(rgb[2]), 255]
+}
+
+fn round3(x: f32) -> f32 {
+    (x * 1000.0).round() / 1000.0
+}
+
+// ---------------------------------------------------------------------------
+// state + edits
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct LayerState {
+    pub index: usize,
+    pub name: String,
+    pub layer: String,
+    pub radius: f32,
+    pub lifetime_min: f32,
+    pub lifetime_max: f32,
+    pub alpha_start: f32,
+    pub alpha_end: f32,
+    pub rate: f32,
+    pub max_particles: i32,
+    pub color: [u8; 4],
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    pub layers: Vec<LayerState>,
+    pub core_radius: f32,
+    pub widest_radius: f32,
+    pub core_alpha: f32,
+    pub halo_alpha: f32,
+    pub lifetime_min: f32,
+    pub lifetime_max: f32,
+    pub rate: f32,
+    pub base_color: [u8; 3],
+}
+
+fn system_lifetime(p: &PcfFile, sys: usize) -> (f32, f32) {
+    if let Some(i) = child_index(p, sys, "initializers", "Lifetime Random") {
+        return (
+            get_float(p, i, "lifetime_min").unwrap_or(0.0),
+            get_float(p, i, "lifetime_max").unwrap_or(0.0),
+        );
+    }
+    (0.0, 0.0)
+}
+
+fn system_alpha(p: &PcfFile, sys: usize) -> (f32, f32) {
+    if let Some(i) = child_index(p, sys, "operators", "Alpha Fade and Decay") {
+        return (
+            get_float(p, i, "start_alpha").unwrap_or(0.0),
+            get_float(p, i, "end_alpha").unwrap_or(0.0),
+        );
+    }
+    (0.0, 0.0)
+}
+
+fn system_rate(p: &PcfFile, sys: usize) -> f32 {
+    for i in element_array(p, sys, "emitters") {
+        if let Some(r) = get_float(p, i as usize, "emission_rate") {
+            return r;
+        }
+    }
+    0.0
+}
+
+pub fn read_state(p: &PcfFile) -> State {
+    let mut st = State::default();
+    for sys in laser_systems(p) {
+        let (lmin, lmax) = system_lifetime(p, sys);
+        let (a0, a1) = system_alpha(p, sys);
+        st.layers.push(LayerState {
+            index: sys,
+            name: String::from_utf8_lossy(&p.elements[sys].element_name).to_string(),
+            layer: layer_of(&p.elements[sys].element_name).to_string(),
+            radius: get_float(p, sys, "radius").unwrap_or(1.0),
+            lifetime_min: lmin,
+            lifetime_max: lmax,
+            alpha_start: a0,
+            alpha_end: a1,
+            rate: system_rate(p, sys),
+            max_particles: get_int(p, sys, "max_particles").unwrap_or(0),
+            color: get_color(p, sys, "color").unwrap_or([255, 255, 255, 255]),
+        });
+    }
+    if st.layers.is_empty() {
+        return st;
+    }
+    st.core_radius = st
+        .layers
+        .iter()
+        .find(|l| l.layer == "core")
+        .map(|l| l.radius)
+        .unwrap_or(0.0);
+    st.widest_radius = st.layers.iter().map(|l| l.radius).fold(0.0f32, f32::max);
+    st.core_alpha = st
+        .layers
+        .iter()
+        .find(|l| l.layer == "core")
+        .map(|l| l.alpha_start)
+        .unwrap_or(0.0);
+    st.halo_alpha = st
+        .layers
+        .iter()
+        .find(|l| l.layer == "halo4")
+        .or_else(|| st.layers.iter().find(|l| l.layer.starts_with("halo")))
+        .map(|l| l.alpha_start)
+        .unwrap_or(0.0);
+    st.lifetime_min = st.layers[0].lifetime_min;
+    st.lifetime_max = st.layers[0].lifetime_max;
+    st.rate = st.layers[0].rate;
+    let base = st
+        .layers
+        .iter()
+        .find(|l| l.layer == "halo4")
+        .or_else(|| st.layers.iter().find(|l| l.layer.starts_with("halo")))
+        .or_else(|| st.layers.iter().find(|l| l.layer == "core"))
+        .map(|l| l.color)
+        .unwrap_or([255, 255, 255, 255]);
+    st.base_color = [base[0], base[1], base[2]];
+    st
+}
+
+pub struct Edit {
+    pub scale: f32,
+    pub lifetime_max: f32,
+    pub rate: f32,
+    pub alpha_scale: f32,
+    pub color: [u8; 3],
+    pub change_scale: bool,
+    pub change_lifetime: bool,
+    pub change_rate: bool,
+    pub change_alpha: bool,
+    pub change_color: bool,
+}
+
+impl Edit {
+    pub fn is_empty(&self) -> bool {
+        !(self.change_scale
+            || self.change_lifetime
+            || self.change_rate
+            || self.change_alpha
+            || self.change_color)
+    }
+}
+
+pub fn apply(p: &mut PcfFile, st: &State, e: &Edit) {
+    let ratio = if st.lifetime_min > 0.0 {
+        (st.lifetime_max / st.lifetime_min).max(1.0)
+    } else {
+        1.2
+    };
+    let lmax = if e.change_lifetime {
+        e.lifetime_max
+    } else {
+        st.lifetime_max
+    };
+    let lmin = if e.change_lifetime {
+        lmax / ratio
+    } else {
+        st.lifetime_min
+    };
+    let rate = if e.change_rate { e.rate } else { st.rate };
+
+    for li in &st.layers {
+        if e.change_scale {
+            let r = round3(li.radius * e.scale);
+            set_radius(p, li.index, r);
+        }
+        if e.change_lifetime {
+            set_lifetime(p, li.index, round3(lmin), round3(lmax));
+        }
+        if e.change_rate {
+            set_emission_rate(p, li.index, e.rate);
+        }
+        if e.change_rate || e.change_lifetime {
+            let needed = ((rate.max(1.0) * lmax * 1.5) as i32).clamp(32, 4000);
+            if needed > li.max_particles {
+                set_int(p, li.index, "max_particles", needed);
+            }
+        }
+        if e.change_alpha {
+            let a = (li.alpha_start * e.alpha_scale).clamp(0.0, 1.0);
+            set_alpha(p, li.index, round3(a));
+        }
+        if e.change_color {
+            set_layer_color(p, li.index, e.color);
+        }
+    }
+}
+
+pub fn set_radius(p: &mut PcfFile, sys: usize, r: f32) {
+    set_float(p, sys, "radius", r);
+    for i in element_array(p, sys, "initializers") {
+        if get_str(p, i as usize, "functionName") == Some(b"Radius Random") {
+            set_float(p, i as usize, "radius_min", r);
+            set_float(p, i as usize, "radius_max", r);
+        }
+    }
+}
+
+pub fn set_lifetime(p: &mut PcfFile, sys: usize, min: f32, max: f32) {
+    if let Some(i) = child_index(p, sys, "initializers", "Lifetime Random") {
+        set_float(p, i, "lifetime_min", min);
+        set_float(p, i, "lifetime_max", max);
+    }
+}
+
+pub fn set_emission_rate(p: &mut PcfFile, sys: usize, rate: f32) {
+    for i in element_array(p, sys, "emitters") {
+        set_float(p, i as usize, "emission_rate", rate);
+    }
+}
+
+pub fn set_alpha(p: &mut PcfFile, sys: usize, start: f32) {
+    if let Some(i) = child_index(p, sys, "operators", "Alpha Fade and Decay") {
+        set_float(p, i, "start_alpha", start);
+    }
+}
+
+pub fn set_layer_color(p: &mut PcfFile, sys: usize, rgb: [u8; 3]) {
+    let layer = layer_of(&p.elements[sys].element_name);
+    let col = shade(rgb, layer);
+    set_color(p, sys, "color", col);
+    for i in element_array(p, sys, "initializers") {
+        if get_str(p, i as usize, "functionName") == Some(b"Color Random") {
+            set_color(p, i as usize, "color1", col);
+            set_color(p, i as usize, "color2", col);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// embedded assets + addon generation
+// ---------------------------------------------------------------------------
+
+pub fn addon_dir(addons_dir: &Path) -> PathBuf {
+    addons_dir.join(ADDON_FOLDER)
+}
+
+/// Return a ready-to-edit addon, creating it from the embedded mod if needed.
+pub fn create_addon(addons_dir: &Path) -> Result<PathBuf, String> {
+    ensure_addon(addons_dir)
+}
+
+fn write_embedded_file(rel: &Path, dest: &Path) -> Result<(), String> {
+    let Some(file) = EMBEDDED.get_file(rel) else {
+        return Err(format!("Bundled laser-trail asset is missing: {}", rel.display()));
+    };
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(dest, file.contents())
+        .map_err(|e| format!("Could not write {}: {e}", dest.display()))
+}
+
+fn write_mod_json(dir: &Path) -> Result<(), String> {
+    let metadata = serde_json::json!({
+        "addon_name": ADDON_NAME,
+        "contents": ["Particles", "Materials"],
+        "description": "Laser projectile trails (laser-trail_tf2) tuned in the Laser Trail tab.",
+        "type": ADDON_TYPE,
+    });
+    std::fs::write(
+        dir.join("mod.json"),
+        serde_json::to_string_pretty(&metadata).unwrap_or_default(),
+    )
+    .map_err(|e| format!("Could not write {}: {e}", dir.join("mod.json").display()))
+}
+
+fn copy_embedded_dir(dir: &include_dir::Dir<'_>, addon: &Path) -> Result<(), String> {
+    for file in dir.files() {
+        let rel = file.path();
+        let dest = addon.join(rel);
+        if !dest.exists() {
+            write_embedded_file(rel, &dest)?;
+        }
+    }
+    for sub in dir.dirs() {
+        copy_embedded_dir(sub, addon)?;
+    }
+    Ok(())
+}
+
+/// Create the addon from the embedded mod and fill in anything that is
+/// missing. Existing PCFs are left untouched so repeated applies do not undo
+/// previous tuning; use [`reset_to_original`] to restore them.
+pub fn ensure_addon(addons_dir: &Path) -> Result<PathBuf, String> {
+    let dir = addon_dir(addons_dir);
+    std::fs::create_dir_all(dir.join("particles"))
+        .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    copy_embedded_dir(&EMBEDDED, &dir)?;
+    write_mod_json(&dir)?;
+    Ok(dir)
+}
+
+fn decode_embedded(name: &str) -> Result<PcfFile, String> {
+    let rel = format!("particles/{name}");
+    let bytes = EMBEDDED
+        .get_file(&rel)
+        .ok_or_else(|| format!("Bundled {rel} is missing."))?
+        .contents();
+    let mut pcf = PcfFile::new(PathBuf::from(name));
+    pcf.decode_bytes(bytes)
+        .map_err(|e| format!("{name}: {e}"))?;
+    Ok(pcf)
+}
+
+/// State of the pristine embedded mod (used before the addon is generated).
+pub fn load_state_from_embedded() -> Result<State, String> {
+    let pcf = decode_embedded(PCF_FILES[0])?;
+    Ok(read_state(&pcf))
+}
+
+/// State of the generated addon, falling back to the embedded mod.
+pub fn load_state(addons_dir: &Path) -> Result<State, String> {
+    load_state_from_addon(addons_dir)
+}
+
+/// State of the generated addon, falling back to the embedded mod.
+pub fn load_state_from_addon(addons_dir: &Path) -> Result<State, String> {
+    let path = addon_dir(addons_dir).join("particles").join(PCF_FILES[0]);
+    if path.is_file() {
+        let pcf = PcfFile::load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(read_state(&pcf))
+    } else {
+        load_state_from_embedded()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ApplyReport {
+    pub addon_dir: PathBuf,
+    pub layers: usize,
+    pub state: State,
+}
+
+/// Write the requested edits to both PCFs in the generated addon.
+pub fn apply_edits(addons_dir: &Path, edit: &Edit) -> Result<ApplyReport, String> {
+    if edit.is_empty() {
+        return Err("No changes to apply — move a slider first.".to_string());
+    }
+    let dir = ensure_addon(addons_dir)?;
+    let mut layers = 0usize;
+    for name in PCF_FILES {
+        let path = dir.join("particles").join(name);
+        let mut pcf = PcfFile::load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let state = read_state(&pcf);
+        if state.layers.is_empty() {
+            return Err(format!("{}: no laser_* particle systems found.", path.display()));
+        }
+        layers = state.layers.len();
+        apply(&mut pcf, &state, edit);
+        pcf.save(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let state = load_state_from_addon(addons_dir)?;
+    Ok(ApplyReport {
+        addon_dir: dir,
+        layers,
+        state,
+    })
+}
+
+/// Restore the embedded (pristine) PCFs in the addon.
+pub fn reset_to_original(addons_dir: &Path) -> Result<State, String> {
+    let dir = ensure_addon(addons_dir)?;
+    for name in PCF_FILES {
+        write_embedded_file(
+            &PathBuf::from("particles").join(name),
+            &dir.join("particles").join(name),
+        )?;
+    }
+    load_state_from_addon(addons_dir)
+}
+
+pub fn remove_addon(addons_dir: &Path) -> Result<(), String> {
+    let dir = addon_dir(addons_dir);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| format!("Could not remove {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lasertrail-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn embedded_assets_are_complete() {
+        for rel in [
+            "particles/rockettrail.pcf",
+            "particles/rockettrail_dx80.pcf",
+            "particles/halloween.pcf",
+            "materials/effects/trails_laser_core.vmt",
+            "materials/effects/trails_laser_core.vtf",
+            "materials/effects/trails_laser_halo.vmt",
+            "materials/particle/transformers_devastation/td_elec_arc.vtf",
+            "materials/particle/transformers_devastation/td_toon_ring.vtf",
+        ] {
+            assert!(EMBEDDED.get_file(rel).is_some(), "missing embedded {rel}");
+        }
+    }
+
+    #[test]
+    fn embedded_pcfs_round_trip_byte_for_byte() {
+        for name in [
+            "rockettrail.pcf",
+            "rockettrail_dx80.pcf",
+            "halloween.pcf",
+        ] {
+            let rel = format!("particles/{name}");
+            let original = EMBEDDED.get_file(&rel).unwrap().contents();
+            let mut pcf = PcfFile::new(PathBuf::from(name));
+            pcf.decode_bytes(original).unwrap();
+            assert_eq!(pcf.encode_bytes(), original, "{name} did not round-trip");
+        }
+    }
+
+    #[test]
+    fn embedded_state_matches_the_official_defaults() {
+        let st = load_state_from_embedded().unwrap();
+        assert_eq!(st.layers.len(), 5);
+        assert!((st.core_radius - 0.9).abs() < 1e-3);
+        assert!((st.widest_radius - 4.8).abs() < 1e-3);
+        assert!((st.lifetime_min - 2.0).abs() < 1e-3);
+        assert!((st.lifetime_max - 2.4).abs() < 1e-3);
+        assert!((st.rate - 32.0).abs() < 1e-3);
+        assert!((st.core_alpha - 1.0).abs() < 1e-3);
+        assert!((st.halo_alpha - 0.09).abs() < 1e-3);
+        assert_eq!(st.base_color, [150, 60, 255]);
+    }
+
+    #[test]
+    fn core_is_shaded_lighter_than_the_halo() {
+        let halo = shade([60, 240, 255], "halo4");
+        let core = shade([60, 240, 255], "core");
+        assert_eq!(halo, [60, 240, 255, 255]);
+        assert!(core[0] >= halo[0] && core[1] >= halo[1] && core[2] >= halo[2]);
+        assert!(core[0] > halo[0] || core[1] > halo[1] || core[2] > halo[2]);
+    }
+
+    #[test]
+    fn addon_is_created_with_metadata_and_assets() {
+        let base = temp_dir("addon");
+        let dir = ensure_addon(&base).unwrap();
+        assert!(dir.join("mod.json").is_file());
+        assert!(dir.join("particles/rockettrail.pcf").is_file());
+        assert!(dir.join("particles/rockettrail_dx80.pcf").is_file());
+        assert!(dir.join("particles/halloween.pcf").is_file());
+        assert!(dir
+            .join("materials/effects/trails_laser_core.vtf")
+            .is_file());
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("mod.json")).unwrap()).unwrap();
+        assert_eq!(meta["addon_name"], ADDON_NAME);
+        assert_eq!(meta["type"], ADDON_TYPE);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_writes_both_pcfs_and_all_parameters() {
+        let base = temp_dir("apply");
+        let edit = Edit {
+            scale: 0.5,
+            lifetime_max: 1.5,
+            rate: 64.0,
+            alpha_scale: 0.5,
+            color: [255, 60, 60],
+            change_scale: true,
+            change_lifetime: true,
+            change_rate: true,
+            change_alpha: true,
+            change_color: true,
+        };
+        let report = apply_edits(&base, &edit).unwrap();
+        assert_eq!(report.layers, 5);
+
+        let st = load_state_from_addon(&base).unwrap();
+        assert!((st.core_radius - 0.45).abs() < 1e-3);
+        assert!((st.widest_radius - 2.4).abs() < 1e-3);
+        assert!((st.lifetime_max - 1.5).abs() < 1e-3);
+        assert!((st.lifetime_min - 1.25).abs() < 1e-3);
+        assert!((st.rate - 64.0).abs() < 1e-3);
+        assert!((st.core_alpha - 0.5).abs() < 1e-3);
+        assert!((st.halo_alpha - 0.045).abs() < 1e-3);
+        assert_eq!(st.base_color, [255, 60, 60]);
+        assert!(st.layers.iter().all(|l| l.max_particles >= 144));
+        // The core stays lighter than its halo after recolouring.
+        let core = st.layers.iter().find(|l| l.layer == "core").unwrap();
+        let halo = st.layers.iter().find(|l| l.layer == "halo4").unwrap();
+        assert!(core.color[0] >= halo.color[0]);
+
+        // Both files are edited identically.
+        for name in PCF_FILES {
+            let pcf =
+                PcfFile::load(&addon_dir(&base).join("particles").join(name)).unwrap();
+            let st = read_state(&pcf);
+            assert!((st.core_radius - 0.45).abs() < 1e-3, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reset_restores_the_embedded_bytes() {
+        let base = temp_dir("reset");
+        let edit = Edit {
+            scale: 0.75,
+            lifetime_max: 3.0,
+            rate: 32.0,
+            alpha_scale: 1.0,
+            color: [0, 0, 0],
+            change_scale: true,
+            change_lifetime: false,
+            change_rate: false,
+            change_alpha: false,
+            change_color: false,
+        };
+        apply_edits(&base, &edit).unwrap();
+        reset_to_original(&base).unwrap();
+        for name in PCF_FILES {
+            let path = addon_dir(&base).join("particles").join(name);
+            let restored = std::fs::read(&path).unwrap();
+            let embedded = EMBEDDED
+                .get_file(&format!("particles/{name}"))
+                .unwrap()
+                .contents();
+            assert_eq!(restored, embedded, "{name} was not restored");
+        }
+        let st = load_state_from_addon(&base).unwrap();
+        assert!((st.core_radius - 0.9).abs() < 1e-3);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn empty_edit_is_rejected() {
+        let st = load_state_from_embedded().unwrap();
+        let edit = Edit {
+            scale: 1.0,
+            lifetime_max: st.lifetime_max,
+            rate: st.rate,
+            alpha_scale: 1.0,
+            color: st.base_color,
+            change_scale: false,
+            change_lifetime: false,
+            change_rate: false,
+            change_alpha: false,
+            change_color: false,
+        };
+        assert!(edit.is_empty());
+        let base = temp_dir("empty");
+        assert!(apply_edits(&base, &edit).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn repeated_ensure_keeps_existing_tuning() {
+        let base = temp_dir("idempotent");
+        let edit = Edit {
+            scale: 0.6,
+            lifetime_max: 2.0,
+            rate: 40.0,
+            alpha_scale: 0.8,
+            color: [10, 20, 30],
+            change_scale: true,
+            change_lifetime: true,
+            change_rate: true,
+            change_alpha: true,
+            change_color: true,
+        };
+        apply_edits(&base, &edit).unwrap();
+        let before = std::fs::read(addon_dir(&base).join("particles").join(PCF_FILES[0])).unwrap();
+        ensure_addon(&base).unwrap();
+        let after = std::fs::read(addon_dir(&base).join("particles").join(PCF_FILES[0])).unwrap();
+        assert_eq!(before, after, "ensure_addon overwrote tuned files");
+        let st = load_state_from_addon(&base).unwrap();
+        assert_eq!(st.layers.len(), 5);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_pipeline_cleanup_keeps_the_five_laser_layers() {
+        // `core::install` runs `remove_duplicate_elements` before packing a PCF;
+        // make sure that pass does not drop or rename the rope layers.
+        let base = temp_dir("pipeline");
+        let edit = Edit {
+            scale: 1.25,
+            lifetime_max: 2.4,
+            rate: 32.0,
+            alpha_scale: 1.0,
+            color: [150, 60, 255],
+            change_scale: true,
+            change_lifetime: false,
+            change_rate: false,
+            change_alpha: false,
+            change_color: false,
+        };
+        apply_edits(&base, &edit).unwrap();
+        for name in PCF_FILES {
+            let mut pcf = PcfFile::load(&addon_dir(&base).join("particles").join(name)).unwrap();
+            let before = read_state(&pcf).layers.len();
+            super::super::pcf::remove_duplicate_elements(&mut pcf);
+            let after = read_state(&pcf);
+            assert_eq!(before, 5, "{name}");
+            assert_eq!(after.layers.len(), 5, "{name}: layers lost during cleanup");
+            assert!((after.core_radius - 1.125).abs() < 1e-3, "{name}");
+            assert_eq!(after.base_color, [150, 60, 255], "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cleaned_addon_pcfs_fit_vanilla_entry() {
+        let base = temp_dir("staging");
+        let addon = ensure_addon(&base).unwrap();
+        let vanilla_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/backup/particles");
+        for name in ["rockettrail.pcf", "rockettrail_dx80.pcf", "halloween.pcf"] {
+            let mut pcf = PcfFile::load(&addon.join("particles").join(name)).unwrap();
+            let raw = pcf.encode_bytes().len();
+            super::super::pcf::remove_duplicate_elements(&mut pcf);
+            let cleaned = pcf.encode_bytes().len();
+            let vanilla_len = std::fs::metadata(vanilla_dir.join(name)).unwrap().len() as usize;
+            assert!(cleaned < raw, "{name} was not cleaned");
+            assert!(cleaned <= vanilla_len, "{name}: cleaned={cleaned} vanilla={vanilla_len}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn full_install_packs_pcfs_materials_and_registration_assets() {
+        use super::super::addons::AddonService;
+        use super::super::config::Config;
+        use super::super::install::{InstallOptions, InstallService};
+        use super::super::sourcemod::Sourcemods;
+        use super::super::vpk::VpkFile;
+
+        let base = temp_dir("full-install");
+        let mut config = Config::new(true, false, false, false);
+        config.install_dir = base.clone();
+        config.project_dir = base.join("data");
+        config.settings_dir = base.join("config");
+        config.temp_dir = base.join("temp");
+        config.builtin_dir = base.join("_builtin");
+        config.backup_dir = base.join("backup");
+        config.mods_dir = base.join("mods");
+        config.particles_dir = base.join("mods/particles");
+        config.addons_dir = base.join("mods/addons");
+        config.addon_metadata_file = base.join("config/addon_metadata.json");
+        config.app_settings_file = base.join("config/app_settings.json");
+        config.temp_to_be_processed_dir = base.join("temp/to_be_processed");
+        config.temp_to_be_referenced_dir = base.join("temp/to_be_referenced");
+        config.temp_to_be_patched_dir = base.join("temp/to_be_patched");
+        config.temp_to_be_vpk_dir = base.join("temp/to_be_vpk");
+
+        super::super::backup_manager::extract_embedded_assets(&config).unwrap();
+        let embedded_backup = super::super::backup_manager::EMBEDDED_BACKUP.clone();
+        embedded_backup.extract(&config.backup_dir).unwrap();
+        if let Some(error) = super::super::backup_manager::prepare_working_copy(&config) {
+            panic!("prepare_working_copy failed: {error}");
+        }
+
+        let tf = base.join("tf");
+        let custom = tf.join("custom");
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::create_dir_all(config.addons_dir.clone()).unwrap();
+        std::fs::write(tf.join("gameinfo.txt"), "\"GameInfo\" { game \"tf\" }").unwrap();
+
+        let vpk_src = base.join("vpk-src/particles");
+        std::fs::create_dir_all(&vpk_src).unwrap();
+        for pcf in super::super::fnmatch::glob(&config.backup_dir.join("particles"), "*.pcf") {
+            if pcf.is_file() {
+                let name = pcf.file_name().unwrap().to_string_lossy().to_string();
+                std::fs::copy(&pcf, vpk_src.join(name)).unwrap();
+            }
+        }
+        let source_root = base.join("vpk-src");
+        let vpk_base = tf.join("tf2_misc");
+        assert!(super::super::vpk::create_vpk(
+            &source_root,
+            &vpk_base,
+            Some(1u64 << 30),
+        ));
+        assert!(tf.join("tf2_misc_dir.vpk").exists(), "test misc VPK was not created");
+        assert!(tf.join("tf2_misc_000.vpk").exists(), "test misc VPK archive was not created");
+
+        let addon = ensure_addon(&config.addons_dir).unwrap();
+        assert!(addon.is_dir());
+        let mut service = AddonService::new(&config);
+        let groups = service.get_addons_grouped();
+        let discovered = groups.values().flatten().any(|a| a.file_path == ADDON_FOLDER || a.addon_name == ADDON_NAME);
+        assert!(discovered, "generated addon was not discovered: {groups:?}");
+
+        let opts = InstallOptions {
+            disable_paint_colors: false,
+            show_console_on_startup: false,
+            fix_mdl_paths: false,
+            skip_quickprecache: true,
+            sourcemod: Sourcemods::Tf2,
+        };
+        let install = InstallService::new(config.clone());
+        let result = install.install(
+            &tf,
+            &[ADDON_FOLDER.to_string()],
+            None,
+            None,
+            &opts,
+        );
+        assert!(result.is_ok(), "install failed: {result:?}");
+
+        let custom_vpk_path = custom.join("_casual_preloader_dir.vpk");
+        assert!(custom_vpk_path.is_file(), "custom VPK was not created");
+        let custom_vpk = VpkFile::open(&custom_vpk_path).unwrap();
+        let custom_files = custom_vpk.list_files();
+        for material in [
+            "materials/effects/trails_laser_core.vmt",
+            "materials/effects/trails_laser_core.vtf",
+            "materials/effects/trails_laser_halo.vmt",
+            "materials/particle/circle.vmt",
+            "materials/particle/transformers_devastation/td_elec_arc.vmt",
+        ] {
+            assert!(custom_files.iter().any(|f| f.eq_ignore_ascii_case(material)), "{material} missing from custom VPK");
+        }
+
+        let misc_vpk = VpkFile::open(&tf.join("tf2_misc_dir.vpk")).unwrap();
+        let misc_files = misc_vpk.list_files();
+        for pcf in ["particles/rockettrail.pcf", "particles/rockettrail_dx80.pcf", "particles/halloween.pcf"] {
+            assert!(misc_files.iter().any(|f| f.eq_ignore_ascii_case(pcf)), "{pcf} missing from misc VPK");
+        }
+        let rockettrail_bytes = misc_vpk.get_file_data("particles/rockettrail.pcf").unwrap();
+        let mut patched = PcfFile::new(PathBuf::from("rockettrail.pcf"));
+        patched.decode_bytes(&rockettrail_bytes).unwrap();
+        assert_eq!(read_state(&patched).layers.len(), 5);
+
+        let halloween_bytes = misc_vpk.get_file_data("particles/halloween.pcf").unwrap();
+        let mut halloween = PcfFile::new(PathBuf::from("halloween.pcf"));
+        halloween.decode_bytes(&halloween_bytes).unwrap();
+        let system_names = halloween.element_names_of_type("DmeParticleSystemDefinition");
+        assert!(
+            system_names.iter().any(|name| name == "rockettrail_airstrike_spin_1"),
+            "nested addon halloween.pcf did not win over the generated vanilla copy"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn addon_can_be_removed() {
+        let base = temp_dir("remove");
+        let dir = ensure_addon(&base).unwrap();
+        assert!(dir.is_dir());
+        remove_addon(&base).unwrap();
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

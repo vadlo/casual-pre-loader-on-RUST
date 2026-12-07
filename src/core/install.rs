@@ -260,7 +260,11 @@ impl InstallService {
                 check_cancel!();
                 let rel_path = super::fsutil::relpath(src_path, addon_dir);
                 let dest_path = if src_path.extension().map(|e| e.to_string_lossy().to_lowercase() == "pcf").unwrap_or(false) {
-                    config.temp_to_be_patched_dir.join(&rel_path)
+                    // PCFs are patched into `particles/<name>.pcf` in the working
+                    // VPK. Flatten them in `files_to_copy` order so addon load
+                    // order, not directory traversal order, decides overrides.
+                    let name = src_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    config.temp_to_be_patched_dir.join(name)
                 } else {
                     config.temp_to_be_vpk_dir.join(&rel_path)
                 };

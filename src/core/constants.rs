@@ -135,7 +135,7 @@ pub const DESCRIPTION: &str = "TF2 particle modifications via some wizardry.";
 pub const PROGRAM_AUTHOR: &str = "cueki";
 pub const PROGRAM_NAME: &str = "casual-pre-loader";
 pub const REMOTE_REPO: &str = "cueki/casual-pre-loader";
-pub const VERSION: &str = "2.4.0";
+pub const VERSION: &str = "2.5.0";
 
 /// (particle file, list of particle names). "PARTICLE_GROUP_MAPPING"
 pub const PARTICLE_GROUP_MAPPING: &[(&str, &[&str])] = &[
