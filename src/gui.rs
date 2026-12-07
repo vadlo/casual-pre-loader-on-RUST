@@ -304,13 +304,19 @@ impl App {
             compvm_guide: None,
             compvm_auto_install: true,
             compvm_textures: HashMap::new(),
-            laser_state,
-            laser_error,
-            laser_scale: 1.0,
+            laser_scale: laser_state
+                .as_ref()
+                .map(|state| state.widest_radius.max(1e-4))
+                .unwrap_or(1.0),
             laser_lifetime,
             laser_rate,
-            laser_alpha: 1.0,
+            laser_alpha: laser_state
+                .as_ref()
+                .map(|state| state.core_alpha.clamp(0.0, 1.0))
+                .unwrap_or(1.0),
             laser_color,
+            laser_state,
+            laser_error,
             laser_auto_install: true,
             laser_status,
         }
@@ -626,8 +632,16 @@ impl App {
                 self.laser_lifetime = state.lifetime_max;
                 self.laser_rate = state.rate;
                 self.laser_color = state.base_color;
-                self.laser_scale = 1.0;
-                self.laser_alpha = 1.0;
+                self.laser_scale = if state.widest_radius.is_finite() && state.widest_radius > 1e-4 {
+                    state.widest_radius
+                } else {
+                    1.0
+                };
+                self.laser_alpha = if state.core_alpha.is_finite() {
+                    state.core_alpha.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
                 self.laser_state = Some(state);
                 self.laser_error = None;
             }
@@ -646,16 +660,39 @@ impl App {
 
     fn laser_edit(&self) -> Option<lasertrail::Edit> {
         let state = self.laser_state.as_ref()?;
+        let current_widest = if state.widest_radius.is_finite() && state.widest_radius > 1e-4 {
+            state.widest_radius
+        } else {
+            1.0
+        };
+        let target_widest = if self.laser_scale.is_finite() {
+            self.laser_scale.max(1e-4)
+        } else {
+            current_widest
+        };
+        let target_alpha = if self.laser_alpha.is_finite() {
+            self.laser_alpha.clamp(0.0, 1.0)
+        } else {
+            state.core_alpha.clamp(0.0, 1.0)
+        };
+        // `apply_edits` scales radii / alpha relative to the currently saved
+        // PCF. The sliders themselves show absolute currently applied values,
+        // so convert target value -> relative adjustment here.
+        let alpha_scale = if state.core_alpha > 1e-4 {
+            target_alpha / state.core_alpha
+        } else {
+            1.0
+        };
         Some(lasertrail::Edit {
-            scale: self.laser_scale,
+            scale: target_widest / current_widest,
             lifetime_max: self.laser_lifetime,
             rate: self.laser_rate,
-            alpha_scale: self.laser_alpha,
+            alpha_scale,
             color: self.laser_color,
-            change_scale: (self.laser_scale - 1.0).abs() > 1e-4,
+            change_scale: (self.laser_scale - state.widest_radius).abs() > 1e-4,
             change_lifetime: (self.laser_lifetime - state.lifetime_max).abs() > 1e-4,
             change_rate: (self.laser_rate - state.rate).abs() > 1e-4,
-            change_alpha: (self.laser_alpha - 1.0).abs() > 1e-4,
+            change_alpha: (self.laser_alpha - state.core_alpha).abs() > 1e-4,
             change_color: self.laser_color != state.base_color,
         })
     }
@@ -1000,7 +1037,7 @@ mod laser_trail_tests {
     use super::*;
 
     #[test]
-    fn reload_after_apply_shows_saved_values_and_neutral_pending_adjustments() {
+    fn reload_after_apply_shows_saved_values_in_all_sliders() {
         let base = std::env::temp_dir().join(format!("laser-gui-reload-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let addons_dir = base.join("addons");
@@ -1040,9 +1077,41 @@ mod laser_trail_tests {
         assert!((state.halo_alpha - 0.045).abs() < 1e-3);
         assert!((state.lifetime_min - 2.5).abs() < 1e-3);
         assert!((state.lifetime_max - 3.0).abs() < 1e-3);
-        assert!((app.laser_scale - 1.0).abs() < 1e-4);
-        assert!((app.laser_alpha - 1.0).abs() < 1e-4);
+        assert!((app.laser_scale - pcf_state.widest_radius).abs() < 1e-4);
+        assert!((app.laser_scale - 2.4).abs() < 1e-3);
+        assert!((app.laser_alpha - pcf_state.core_alpha).abs() < 1e-4);
+        assert!((app.laser_alpha - 0.5).abs() < 1e-3);
         assert!(app.laser_edit().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn absolute_slider_values_are_converted_to_relative_pcf_edits() {
+        let base = std::env::temp_dir().join(format!("laser-gui-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let addons_dir = base.join("addons");
+        std::fs::create_dir_all(&addons_dir).unwrap();
+
+        let mut app = App::new(Config::new(true, false, false, false));
+        app.config.addons_dir = addons_dir;
+        app.reload_laser_state();
+
+        let state = app.laser_state.clone().unwrap();
+        app.laser_scale = state.widest_radius * 0.5;
+        app.laser_alpha = state.core_alpha * 0.25;
+        app.laser_lifetime = state.lifetime_max;
+        app.laser_rate = state.rate;
+        app.laser_color = state.base_color;
+
+        let edit = app.laser_edit().unwrap();
+        assert!(edit.change_scale);
+        assert!(edit.change_alpha);
+        assert!((edit.scale - 0.5).abs() < 1e-4);
+        assert!((edit.alpha_scale - 0.25).abs() < 1e-4);
+        assert!(!edit.change_lifetime);
+        assert!(!edit.change_rate);
+        assert!(!edit.change_color);
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2118,10 +2187,8 @@ impl App {
             return;
         };
 
-        // The top controls for scale/brightness are *relative adjustments*: after
-        // a successful Apply they return to neutral. Keep the actual persisted
-        // values in PCF visible separately so "reset to 1.0" is not mistaken for
-        // "reset the trail itself". Length, density and colour are absolute.
+        // Every slider shows the currently saved value. Apply converts absolute
+        // slider targets into the relative operations required by the PCF editor.
         ui.horizontal(|ui| {
             ui.add_space(20.0);
             ui.vertical(|ui| {
@@ -2188,8 +2255,8 @@ impl App {
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(
-                            "Sliders for thickness/brightness are pending relative changes; after Apply they reset to ×1.00. \
-                             Length, density, colour and all values above reflect the currently saved PCF.",
+                            "All controls show currently applied values read back from PCF. Change a value and press Apply; \
+                             the PCFs are read back again so the sliders match what was saved.",
                         )
                         .size(FONT_SIZE_SMALL)
                         .color(FG_MUTED),
@@ -2198,6 +2265,15 @@ impl App {
             });
         });
         ui.add_space(10.0);
+
+        let pending_scale = if state.widest_radius.is_finite()
+            && state.widest_radius > 1e-4
+            && self.laser_scale.is_finite()
+        {
+            self.laser_scale / state.widest_radius
+        } else {
+            1.0
+        };
 
         egui::ScrollArea::vertical()
             .id_salt("laser_scroll")
@@ -2209,28 +2285,28 @@ impl App {
 
                         // ---- thickness ----
                         ui.add_space(6.0);
-                        ui.heading("Beam thickness adjustment");
+                        ui.heading("Beam thickness (widest halo)");
                         ui.horizontal(|ui| {
                             ui.add(
-                                egui::Slider::new(&mut self.laser_scale, 0.25..=2.0)
+                                egui::Slider::new(&mut self.laser_scale, 0.05..=12.0)
                                     .step_by(0.01)
-                                    .fixed_decimals(2)
-                                    .text("×"),
+                                    .fixed_decimals(3)
+                                    .text("widest"),
                             );
                             ui.add(
                                 egui::DragValue::new(&mut self.laser_scale)
                                     .speed(0.01)
-                                    .range(0.25..=2.0)
-                                    .fixed_decimals(2),
+                                    .range(0.05..=12.0)
+                                    .fixed_decimals(3),
                             );
                         });
                         ui.label(
                             egui::RichText::new(format!(
-                                "core {:.2} → {:.2}     halo {:.2} → {:.2}",
+                                "core {:.3} → {:.3}     halo {:.3} → {:.3}; pending scale {pending_scale:.3}×",
                                 state.core_radius,
-                                state.core_radius * self.laser_scale,
+                                state.core_radius * pending_scale,
                                 state.widest_radius,
-                                state.widest_radius * self.laser_scale
+                                state.widest_radius * pending_scale,
                             ))
                             .color(FG_MUTED),
                         );
@@ -2272,28 +2348,32 @@ impl App {
 
                         // ---- brightness ----
                         ui.add_space(10.0);
-                        ui.heading("Brightness / glow adjustment");
+                        ui.heading("Brightness / glow (core)");
                         ui.horizontal(|ui| {
                             ui.add(
-                                egui::Slider::new(&mut self.laser_alpha, 0.2..=1.5)
+                                egui::Slider::new(&mut self.laser_alpha, 0.0..=1.0)
                                     .step_by(0.01)
-                                    .fixed_decimals(2)
-                                    .text("×"),
+                                    .fixed_decimals(3),
                             );
                             ui.add(
                                 egui::DragValue::new(&mut self.laser_alpha)
                                     .speed(0.01)
-                                    .range(0.2..=1.5)
-                                    .fixed_decimals(2),
+                                    .range(0.0..=1.0)
+                                    .fixed_decimals(3),
                             );
                         });
+                        let alpha_scale = if state.core_alpha > 1e-4 {
+                            self.laser_alpha / state.core_alpha
+                        } else {
+                            1.0
+                        };
                         ui.label(
                             egui::RichText::new(format!(
-                                "core {:.2} → {:.2}     halo {:.2} → {:.2}",
+                                "core {:.3} → {:.3}     halo {:.3} → {:.3}; pending scale {alpha_scale:.3}×",
                                 state.core_alpha,
-                                (state.core_alpha * self.laser_alpha).min(1.0),
+                                self.laser_alpha.clamp(0.0, 1.0),
                                 state.halo_alpha,
-                                (state.halo_alpha * self.laser_alpha).min(1.0)
+                                (state.halo_alpha * alpha_scale).min(1.0)
                             ))
                             .color(FG_MUTED),
                         );
@@ -2361,8 +2441,8 @@ impl App {
                         draw_laser_beam(
                             ui,
                             self.laser_color,
-                            state.core_radius * self.laser_scale,
-                            state.widest_radius * self.laser_scale,
+                            state.core_radius * pending_scale,
+                            state.widest_radius * pending_scale,
                         );
 
                         // ---- layers ----
@@ -2386,7 +2466,7 @@ impl App {
                                             ui.label(format!("{:.2}", layer.radius));
                                             ui.label(format!(
                                                 "{:.2}",
-                                                layer.radius * self.laser_scale
+                                                layer.radius * pending_scale
                                             ));
                                             ui.label(format!(
                                                 "{:.2} → {:.2}",
@@ -2401,8 +2481,8 @@ impl App {
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             if ui.button("Reset sliders").clicked() {
-                                self.laser_scale = 1.0;
-                                self.laser_alpha = 1.0;
+                                self.laser_scale = state.widest_radius.max(1e-4);
+                                self.laser_alpha = state.core_alpha.clamp(0.0, 1.0);
                                 self.laser_lifetime = state.lifetime_max;
                                 self.laser_rate = state.rate;
                                 self.laser_color = state.base_color;
