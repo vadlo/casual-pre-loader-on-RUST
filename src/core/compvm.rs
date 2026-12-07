@@ -280,7 +280,13 @@ fn install_models_inner(
             return Err(format!("Missing QC file: {}", qc.display()));
         }
         let percent = 20 + ((index as i32) * 65) / count as i32;
-        progress(percent, &format!("Compiling {} viewmodel animations...", class.name));
+        progress(
+            percent,
+            &super::i18n::trf(
+                "Compiling {class} viewmodel animations...",
+                &[("class", super::i18n::tr(class.name))],
+            ),
+        );
 
         let mut command = Command::new(studio);
         command

@@ -81,6 +81,8 @@ via `include_dir` / `include_bytes!`, so the resulting `.exe` is fully self-cont
 
 ## GUI (egui/eframe, dark lavender theme)
 
+Interface language: **Russian / English**, switchable at the top; saved as `language` (`ru` / `en`, Russian by default).
+
 Sidebar nav **Particles / Addons / CompVM / Laser Trail / Settings**; profile selector + add; **Install** + **Restore**;
 - **ConflictMatrix**: per-mod rows, per-particle (or group, **Simple Mode** toggle) columns,
   Select-All per row, one-mod-per-column, saved selections, counts; **Deselect All**

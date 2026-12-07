@@ -159,7 +159,7 @@ impl InstallService {
             base_default_pcf = Some(p);
             base_default_parents = parents;
         }
-        progress(0, "Installing addons...");
+        progress(0, &super::i18n::tr("Installing addons..."));
 
         // ---- collect files to copy ----
         let mut total_files = 0usize;
@@ -255,7 +255,10 @@ impl InstallService {
             let progress_range = 25;
             let completed_base = total_files;
             let mut completed_files = 0usize;
-            progress(10, &format!("Installing addons... (0/{total_files} files)"));
+            progress(10, &super::i18n::trf(
+                    "Installing addons... ({done}/{total} files)",
+                    &[("done", "0".to_string()), ("total", total_files.to_string())],
+                ));
             for (src_path, addon_dir, addon_index) in &files_to_copy {
                 check_cancel!();
                 let rel_path = super::fsutil::relpath(src_path, addon_dir);
@@ -272,7 +275,10 @@ impl InstallService {
                 file_origin.insert(dest_path, *addon_index);
                 completed_files += 1;
                 let current_progress = 10 + ((completed_files * progress_range) / completed_base.max(1)) as i32;
-                progress(current_progress, &format!("Installing addons... ({completed_files}/{total_files} files)"));
+                progress(current_progress, &super::i18n::trf(
+                    "Installing addons... ({done}/{total} files)",
+                    &[("done", completed_files.to_string()), ("total", total_files.to_string())],
+                ));
             }
 
             if is_tf2 {
@@ -336,7 +342,10 @@ impl InstallService {
             let start_progress = 55;
             let progress_range = 25;
             let mut completed_files = 0usize;
-            progress(start_progress, &format!("Processing particle files... (0/{total_pcf})"));
+            progress(start_progress, &super::i18n::trf(
+                    "Processing particle files... ({done}/{total})",
+                    &[("done", "0".to_string()), ("total", total_pcf.to_string())],
+                ));
 
             let base_default_pcf_ref = base_default_pcf.as_ref().unwrap();
             let fh = file_handler.as_ref().unwrap();
@@ -364,14 +373,20 @@ impl InstallService {
                     fh.process_file_pcf(&dx_80_name, &processed_pcf);
                     completed_files += 1;
                     let current_progress = start_progress + ((completed_files * progress_range) / total_pcf.max(1)) as i32;
-                    progress(current_progress, &format!("Processing particle files... ({completed_files}/{total_pcf})"));
+                    progress(current_progress, &super::i18n::trf(
+                    "Processing particle files... ({done}/{total})",
+                    &[("done", completed_files.to_string()), ("total", total_pcf.to_string())],
+                ));
                 }
 
                 fh.process_file_pcf(&base_name, &processed_pcf);
                 let _ = std::fs::remove_file(pcf_file);
                 completed_files += 1;
                 let current_progress = start_progress + ((completed_files * progress_range) / total_pcf.max(1)) as i32;
-                progress(current_progress, &format!("Processing particle files... ({completed_files}/{total_pcf})"));
+                progress(current_progress, &super::i18n::trf(
+                    "Processing particle files... ({done}/{total})",
+                    &[("done", completed_files.to_string()), ("total", total_pcf.to_string())],
+                ));
             }
         } else {
             // non-TF2: move pcfs into temp_to_be_vpk/particles
@@ -383,13 +398,19 @@ impl InstallService {
                 let total = particle_files.len();
                 let start_progress = 50;
                 let progress_range = 30;
-                progress(start_progress, &format!("Copying particle files... (0/{total})"));
+                progress(start_progress, &super::i18n::trf(
+                    "Copying particle files... ({done}/{total})",
+                    &[("done", "0".to_string()), ("total", total.to_string())],
+                ));
                 for (i, pcf_file) in particle_files.iter().enumerate() {
                     check_cancel!();
                     let name = pcf_file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     let _ = super::fsutil::move_path(pcf_file, &particles_dir.join(name));
                     let current_progress = start_progress + (((i + 1) * progress_range) / total) as i32;
-                    progress(current_progress, &format!("Copying particle files... ({}/{total})", i + 1));
+                    progress(current_progress, &super::i18n::trf(
+                    "Copying particle files... ({done}/{total})",
+                    &[("done", (i + 1).to_string()), ("total", total.to_string())],
+                ));
                 }
             }
         }

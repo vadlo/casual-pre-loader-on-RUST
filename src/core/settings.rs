@@ -84,6 +84,7 @@ impl<'de> serde::Deserialize<'de> for Sourcemods {
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     pub active_profile: Option<String>,
+    pub language: String,
     pub details_collapsed: bool,
     pub done_initial_setup: bool,
     pub profiles: BTreeMap<String, Profile>,
@@ -102,6 +103,9 @@ impl Settings {
         let Ok(data) = serde_json::from_str::<Value>(&content) else { return Settings::default() };
         let mut settings = Settings::default();
         // top-level scalars
+        if let Some(v) = data.get("language").and_then(|v| v.as_str()) {
+            settings.language = v.to_string();
+        }
         if let Some(v) = data.get("details_collapsed").and_then(|v| v.as_bool()) {
             settings.details_collapsed = v;
         }
@@ -215,6 +219,7 @@ impl Settings {
         let data = serde_json::json!({
             "active_profile": self.active_profile,
             "details_collapsed": self.details_collapsed,
+            "language": self.language,
             "done_initial_setup": self.done_initial_setup,
             "profiles": profiles_json,
             "skip_launch_options_cleanup_popup": self.skip_launch_options_cleanup_popup,

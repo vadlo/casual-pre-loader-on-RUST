@@ -9,6 +9,7 @@ use crate::core::addons::{AddonInfo, AddonService};
 use crate::core::config::Config;
 use crate::core::conflicts::{detect_addon_overwrites, scan_for_legacy_conflicts};
 use crate::core::constants::*;
+use crate::core::i18n;
 use crate::core::install::{InstallOptions, InstallService};
 use crate::core::lasertrail;
 use crate::core::particle_splits::migrate_old_particle_files;
@@ -200,7 +201,12 @@ pub struct App {
 
 impl App {
     fn new(config: Config) -> App {
-        let settings = Settings::load(&config.app_settings_file);
+        let mut settings = Settings::load(&config.app_settings_file);
+        let language = i18n::Language::from_code(&settings.language);
+        language.set();
+        if settings.language.trim().is_empty() {
+            settings.language = language.code().to_string();
+        }
         let addon_metadata = settings::load_addon_metadata(&config.addon_metadata_file);
         let simple = settings.active().map(|p| p.simple_particle_mode).unwrap_or(true);
         let matrix_selections = settings.active().map(|p| p.matrix_selections.clone()).unwrap_or_default();
@@ -237,7 +243,7 @@ impl App {
         let laser_status = if laser_error.is_some() {
             String::new()
         } else {
-            "Bundled laser trail loaded. Move a slider, then Apply.".to_string()
+            i18n::tr("Bundled laser trail loaded. Move a slider, then Apply.").to_string()
         };
         let mod_urls = load_mod_urls(&config);
 
@@ -266,12 +272,12 @@ impl App {
             show_profile_dialog: false,
             profile_dialog_name: String::new(),
             profile_dialog_path: String::new(),
-            profile_dialog_sourcemod: "Team Fortress 2".to_string(),
+            profile_dialog_sourcemod: i18n::tr("Team Fortress 2").to_string(),
             profile_dialog_editing: None,
             show_modjson_editor: false,
             modjson_addon: None,
             modjson_name: String::new(),
-            modjson_type: "Misc".to_string(),
+            modjson_type: i18n::tr("Misc").to_string(),
             modjson_version: String::new(),
             modjson_description: String::new(),
             modjson_gamebanana: String::new(),
@@ -292,7 +298,7 @@ impl App {
             tf_path,
             sourcemod,
             rescan_done: false,
-            app_title: "cukei's casual pre-loader :)".to_string(),
+            app_title: i18n::tr("cukei's casual pre-loader :)").to_string(),
             mod_urls,
             show_update_dialog: false,
             update_info: Vec::new(),
@@ -324,6 +330,12 @@ impl App {
 
     fn save_settings(&self) {
         let _ = self.settings.save(&self.config.app_settings_file);
+    }
+
+    fn set_language(&mut self, language: i18n::Language) {
+        language.set();
+        self.settings.language = language.code().to_string();
+        self.save_settings();
     }
 
     fn save_addon_metadata(&self) {
@@ -445,8 +457,8 @@ impl App {
         let selected_addons = self.get_selected_addons_for_install();
         if selected_addons.is_empty() {
             self.confirm = Some(ConfirmDialog {
-                title: "No Addons Selected".to_string(),
-                message: "No addons selected. Continue?".to_string(),
+                title: i18n::tr("No Addons Selected").to_string(),
+                message: i18n::tr("No addons selected. Continue?").to_string(),
                 action: ConfirmAction::NoAddonsSelected,
             });
             return;
@@ -465,7 +477,13 @@ impl App {
         let tf_path = match crate::core::sourcemod::diagnose_game_directory(Some(&self.tf_path)) {
             Ok(p) => p,
             Err(reason) => {
-                self.message_popup = Some(("Invalid target directory!".to_string(), format!("No game directory configured! Set it in Settings.\n\n{reason}\n\nChecked path: {}", self.tf_path.display())));
+                self.message_popup = Some((i18n::tr("Invalid target directory!").to_string(), i18n::trf(
+                    "No game directory configured! Set it in Settings.\n\n{reason}\n\nChecked path: {checked_path}",
+                    &[
+                        ("reason", reason.to_string()),
+                        ("checked_path", self.tf_path.display().to_string()),
+                    ],
+                )));
                 return;
             }
         };
@@ -482,7 +500,8 @@ impl App {
         self.processing = true;
         self.progress = 0;
         self.progress_message = String::new();
-        self.progress_title = format!("Installing to {}...", self.settings.active().map(|p| p.name.clone()).unwrap_or_else(|| "game".into()));
+        let profile_name = self.settings.active().map(|p| p.name.clone()).unwrap_or_else(|| i18n::tr("game"));
+        self.progress_title = i18n::trf("Installing to {name}...", &[("name", profile_name)]);
         self.cancel_flag.store(false, std::sync::atomic::Ordering::SeqCst);
 
         let (tx, rx) = channel::<Message>();
@@ -516,7 +535,7 @@ impl App {
             let result = service.install(&tf_path, &selected_addons, Some(cb), Some(&selections_map), &opts);
             match result {
                 Ok(()) => {
-                    let _ = tx2.send(Message::Success("Mods installed successfully!".to_string(), false));
+                    let _ = tx2.send(Message::Success(i18n::tr("Mods installed successfully!").to_string(), false));
                 }
                 Err(e) => {
                     let was_cancelled = e.to_lowercase().contains("cancelled by user");
@@ -527,11 +546,15 @@ impl App {
                     } else {
                         match cleanup {
                             Ok(()) => {
-                                let _ = tx2.send(Message::Error(format!("Installation failed: {e}\n\nFiles have been restored to default state.")));
+                                let _ = tx2.send(Message::Error(i18n::trf(
+                                    "Installation failed: {e}\n\nFiles have been restored to default state.",
+                                    &[("e", e.to_string())],
+                                )));
                             }
                             Err(ce) => {
-                                let _ = tx2.send(Message::Error(format!(
-                                    "Installation failed and cleanup also failed.\n\nOriginal error: {e}\nCleanup error: {ce}\n\nPlease verify your game files through Steam:\nLibrary > Right-click Team Fortress 2 > Properties > Installed Files > Verify integrity of game files"
+                                let _ = tx2.send(Message::Error(i18n::trf(
+                                    "Installation failed and cleanup also failed.\n\nOriginal error: {e}\nCleanup error: {ce}\n\nPlease verify your game files through Steam:\nLibrary > Right-click Team Fortress 2 > Properties > Installed Files > Verify integrity of game files",
+                                    &[("e", e.to_string()), ("ce", ce.to_string())],
                                 )));
                             }
                         }
@@ -547,8 +570,8 @@ impl App {
             .any(|option| option.enabled && self.compvm_selections.get(option.key).copied().unwrap_or(false));
         if !any_selected {
             self.message_popup = Some((
-                "No Viewmodels Selected".to_string(),
-                "Select at least one option on the CompVM tab before installing.".to_string(),
+                i18n::tr("No Viewmodels Selected").to_string(),
+                i18n::tr("Select at least one option on the CompVM tab before installing.").to_string(),
             ));
             return;
         }
@@ -556,10 +579,13 @@ impl App {
             Ok(path) => path,
             Err(reason) => {
                 self.message_popup = Some((
-                    "Invalid target directory!".to_string(),
-                    format!(
-                        "No game directory configured! Set it in Settings.\n\n{reason}\n\nChecked path: {}",
-                        self.tf_path.display()
+                    i18n::tr("Invalid target directory!").to_string(),
+                    i18n::trf(
+                        "No game directory configured! Set it in Settings.\n\n{reason}\n\nChecked path: {checked_path}",
+                        &[
+                            ("reason", reason.to_string()),
+                            ("checked_path", self.tf_path.display().to_string()),
+                        ],
                     ),
                 ));
                 return;
@@ -575,8 +601,8 @@ impl App {
         self.progress_rx = Some(rx);
         self.processing = true;
         self.progress = 0;
-        self.progress_title = "Generating competitive viewmodels...".to_string();
-        self.progress_message = "Preparing animations...".to_string();
+        self.progress_title = i18n::tr("Generating competitive viewmodels...").to_string();
+        self.progress_message = i18n::tr("Preparing animations...").to_string();
 
         std::thread::spawn(move || {
             let tx_progress = tx.clone();
@@ -599,8 +625,8 @@ impl App {
             Ok(path) => path,
             Err(reason) => {
                 self.message_popup = Some((
-                    "Invalid target directory!".to_string(),
-                    format!("Could not locate the game directory: {reason}"),
+                    i18n::tr("Invalid target directory!").to_string(),
+                    i18n::trf("Could not locate the game directory: {reason}", &[("reason", reason.to_string())]),
                 ));
                 return;
             }
@@ -614,11 +640,11 @@ impl App {
         self.progress_rx = Some(rx);
         self.processing = true;
         self.progress = 0;
-        self.progress_title = "Removing competitive viewmodels...".to_string();
-        self.progress_message = "Removing addon...".to_string();
+        self.progress_title = i18n::tr("Removing competitive viewmodels...").to_string();
+        self.progress_message = i18n::tr("Removing addon...").to_string();
 
         std::thread::spawn(move || {
-            let _ = tx.send(Message::Progress(30, "Removing preload map...".to_string()));
+            let _ = tx.send(Message::Progress(30, i18n::tr("Removing preload map...").to_string()));
             let result = crate::core::compvm::uninstall(&config, &tf_path, remove_preload);
             let _ = tx.send(Message::CompVmDone(result.map(|_| CompVmOutcome::Uninstalled)));
         });
@@ -648,7 +674,7 @@ impl App {
             Ok(_) => {
                 self.laser_state = None;
                 self.laser_error = Some(
-                    "No laser_* particle systems were found in rockettrail.pcf.".to_string(),
+                    i18n::tr("No laser_* particle systems were found in rockettrail.pcf.").to_string(),
                 );
             }
             Err(error) => {
@@ -702,11 +728,11 @@ impl App {
             return;
         }
         let Some(edit) = self.laser_edit() else {
-            self.laser_status = "Laser trail files are not loaded.".to_string();
+            self.laser_status = i18n::tr("Laser trail files are not loaded.").to_string();
             return;
         };
         if edit.is_empty() {
-            self.laser_status = "No changes — move a slider first.".to_string();
+            self.laser_status = i18n::tr("No changes — move a slider first.").to_string();
             return;
         }
         let config = self.config.clone();
@@ -714,10 +740,10 @@ impl App {
         self.progress_rx = Some(rx);
         self.processing = true;
         self.progress = 0;
-        self.progress_title = "Applying laser trail...".to_string();
-        self.progress_message = "Writing particle files...".to_string();
+        self.progress_title = i18n::tr("Applying laser trail...").to_string();
+        self.progress_message = i18n::tr("Writing particle files...").to_string();
         std::thread::spawn(move || {
-            let _ = tx.send(Message::Progress(40, "Writing particle files...".to_string()));
+            let _ = tx.send(Message::Progress(40, i18n::tr("Writing particle files...").to_string()));
             let result = lasertrail::apply_edits(&config.addons_dir, &edit)
                 .map(|report| LaserOutcome::Applied(report.layers));
             let _ = tx.send(Message::LaserDone(result));
@@ -733,8 +759,8 @@ impl App {
         self.progress_rx = Some(rx);
         self.processing = true;
         self.progress = 0;
-        self.progress_title = "Restoring laser trail...".to_string();
-        self.progress_message = "Restoring the original particle files...".to_string();
+        self.progress_title = i18n::tr("Restoring laser trail...").to_string();
+        self.progress_message = i18n::tr("Restoring the original particle files...").to_string();
         std::thread::spawn(move || {
             let result = lasertrail::reset_to_original(&config.addons_dir)
                 .map(|_| LaserOutcome::Reset);
@@ -751,8 +777,8 @@ impl App {
         self.progress_rx = Some(rx);
         self.processing = true;
         self.progress = 0;
-        self.progress_title = "Removing laser trail...".to_string();
-        self.progress_message = "Removing the generated addon...".to_string();
+        self.progress_title = i18n::tr("Removing laser trail...").to_string();
+        self.progress_message = i18n::tr("Removing the generated addon...").to_string();
         std::thread::spawn(move || {
             let result = lasertrail::remove_addon(&config.addons_dir)
                 .map(|_| LaserOutcome::Uninstalled);
@@ -777,12 +803,13 @@ impl App {
     fn start_restore(&mut self) {
         let tf_path = self.tf_path.clone();
         if tf_path.as_os_str().is_empty() {
-            self.message_popup = Some(("Error".to_string(), "No game directory configured!".to_string()));
+            self.message_popup = Some((i18n::tr("Error").to_string(), i18n::tr("No game directory configured!").to_string()));
             return;
         }
         self.processing = true;
         self.progress = 0;
-        self.progress_title = format!("Restoring {}...", self.settings.active().map(|p| p.name.clone()).unwrap_or_else(|| tf_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+        let restoring_name = self.settings.active().map(|p| p.name.clone()).unwrap_or_else(|| tf_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+        self.progress_title = i18n::trf("Restoring {name}...", &[("name", restoring_name)]);
         let (tx, rx) = channel::<Message>();
         self.progress_rx = Some(rx);
         let config = self.config.clone();
@@ -791,8 +818,8 @@ impl App {
             let service = InstallService::new(config);
             let result = service.uninstall(&tf_path, None, sourcemod);
             match result {
-                Ok(()) => { let _ = tx.send(Message::Success("Mods uninstalled successfully!".to_string(), true)); }
-                Err(e) => { let _ = tx.send(Message::Error(format!("An error occurred while uninstalling: {e}"))); }
+                Ok(()) => { let _ = tx.send(Message::Success(i18n::tr("Mods uninstalled successfully!").to_string(), true)); }
+                Err(e) => { let _ = tx.send(Message::Error(i18n::trf("An error occurred while uninstalling: {e}", &[("e", e.to_string())]))); }
             }
             let _ = tx.send(Message::Finished);
         });
@@ -836,9 +863,10 @@ impl App {
                                 self.start_install();
                             } else {
                                 self.message_popup = Some((
-                                    "Viewmodels generated".to_string(),
-                                    format!(
-                                        "The '{display}' addon is now at the top of the preloader load order.\n\nClick Install to pack and install it."
+                                    i18n::tr("Viewmodels generated").to_string(),
+                                    i18n::trf(
+                                        "The '{display}' addon is now at the top of the preloader load order.\n\nClick Install to pack and install it.",
+                                        &[("display", display.to_string())],
                                     ),
                                 ));
                             }
@@ -864,14 +892,14 @@ impl App {
                                 self.start_install();
                             } else {
                                 self.message_popup = Some((
-                                    "Viewmodels removed".to_string(),
+                                    i18n::tr("Viewmodels removed").to_string(),
                                     "The competitive viewmodels addon and preload map were removed.\n\nClick Install to rebuild the preloader VPK without it."
                                         .to_string(),
                                 ));
                             }
                         }
                         Err(error) => {
-                            self.message_popup = Some(("CompVM install failed".to_string(), error));
+                            self.message_popup = Some((i18n::tr("CompVM install failed").to_string(), error));
                         }
                     }
                 }
@@ -892,12 +920,12 @@ impl App {
                             });
                             self.set_addon_selections_from_load_order();
                             self.reload_laser_state();
-                            self.laser_status = "Removed the generated laser trail addon.".to_string();
+                            self.laser_status = i18n::tr("Removed the generated laser trail addon.").to_string();
                             if self.laser_auto_install {
                                 self.do_install(self.get_selected_addons_for_install());
                             } else {
                                 self.message_popup = Some((
-                                    "Laser Trail removed".to_string(),
+                                    i18n::tr("Laser Trail removed").to_string(),
                                     "The 'Laser Trail' addon was removed.\n\nClick Install to rebuild the preloader without it."
                                         .to_string(),
                                 ));
@@ -908,12 +936,14 @@ impl App {
                             self.register_laser_addon();
                             match outcome {
                                 LaserOutcome::Applied(layers) => {
-                                    self.laser_status =
-                                        format!("Applied to {layers} laser layers.");
+                                    self.laser_status = i18n::trf(
+                                        "Applied to {layers} laser layers.",
+                                        &[("layers", layers.to_string())],
+                                    );
                                 }
                                 LaserOutcome::Reset => {
                                     self.laser_status =
-                                        "Restored the original laser trail values.".to_string();
+                                        i18n::tr("Restored the original laser trail values.").to_string();
                                 }
                                 LaserOutcome::Uninstalled => unreachable!(),
                             }
@@ -921,10 +951,10 @@ impl App {
                                 self.start_install();
                             } else {
                                 self.message_popup = Some((
-                                    "Laser Trail ready".to_string(),
-                                    format!(
-                                        "The '{}' addon is now at the top of the preloader load order.\n\nClick Install to pack and install it.",
-                                        lasertrail::ADDON_NAME
+                                    i18n::tr("Laser Trail ready").to_string(),
+                                    i18n::trf(
+                                        "The '{name}' addon is now at the top of the preloader load order.\n\nClick Install to pack and install it.",
+                                        &[("name", lasertrail::ADDON_NAME.to_string())],
                                     ),
                                 ));
                             }
@@ -932,15 +962,15 @@ impl App {
                         Err(error) => {
                             self.laser_status = error.clone();
                             self.message_popup =
-                                Some(("Laser Trail failed".to_string(), error));
+                                Some((i18n::tr("Laser Trail failed").to_string(), error));
                         }
                     }
                 }
                 Message::Error(msg) => {
-                    self.message_popup = Some(("Error".to_string(), msg));
+                    self.message_popup = Some((i18n::tr("Error").to_string(), msg));
                 }
                 Message::Success(msg, is_uninstall) => {
-                    self.message_popup = Some(("Success".to_string(), msg));
+                    self.message_popup = Some((i18n::tr("Success").to_string(), msg));
                     if !is_uninstall {
                         self.pending_launch_options_popup();
                     }
@@ -955,8 +985,8 @@ impl App {
         let skip = self.settings.skip_launch_options_popup;
         if !skip {
             self.message_popup = Some((
-                "Installation Complete - Launch Options Required".to_string(),
-                "Installation completed successfully!\n\nIMPORTANT: You must add the following to your game's launch options:\n\n+exec w/config.cfg\n\nThis ensures the preloader works correctly with your game.".to_string(),
+                i18n::tr("Installation Complete - Launch Options Required").to_string(),
+                i18n::tr("Installation completed successfully!\n\nIMPORTANT: You must add the following to your game's launch options:\n\n+exec w/config.cfg\n\nThis ensures the preloader works correctly with your game.").to_string(),
             ));
         }
     }
@@ -965,14 +995,14 @@ impl App {
 
     fn handle_dropped(&mut self, dropped: Vec<PathBuf>) {
         if self.processing {
-            self.message_popup = Some(("Processing in Progress".to_string(), "Please wait for the current operation to complete.".to_string()));
+            self.message_popup = Some((i18n::tr("Processing in Progress").to_string(), i18n::tr("Please wait for the current operation to complete.").to_string()));
             return;
         }
         if dropped.is_empty() {
             return;
         }
         self.processing = true;
-        self.progress_title = "Processing...".to_string();
+        self.progress_title = i18n::tr("Processing...").to_string();
         let config = self.config.clone();
         let (tx, rx) = channel::<Message>();
         self.progress_rx = Some(rx);
@@ -984,9 +1014,9 @@ impl App {
             }
             if !successful.is_empty() {
                 let msg = if successful.len() == 1 {
-                    format!("Successfully processed {}", successful[0])
+                    i18n::trf("Successfully processed {name}", &[("name", successful[0].clone())])
                 } else {
-                    format!("Successfully processed {} items", successful.len())
+                    i18n::trf("Successfully processed {count} items", &[("count", successful.len().to_string())])
                 };
                 let _ = tx.send(Message::Success(msg, false));
             }
@@ -1117,6 +1147,27 @@ mod laser_trail_tests {
     }
 }
 
+fn install_localized_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    for path in [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\calibri.ttf",
+    ] {
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        let name = "localized_app".to_owned();
+        fonts.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            family.insert(0, name.clone());
+        }
+        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+            family.push(name);
+        }
+        break;
+    }
+    ctx.set_fonts(fonts);
+}
+
 pub fn run(config: Config) -> Result<(), String> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/cueki_icon_old.png")).ok();
     let mut viewport = egui::ViewportBuilder::default()
@@ -1133,6 +1184,7 @@ pub fn run(config: Config) -> Result<(), String> {
         "casual-pre-loader",
         options,
         Box::new(|cc| {
+            install_localized_fonts(&cc.egui_ctx);
             // dark theme
             let mut visuals = egui::Visuals::dark();
             visuals.panel_fill = BG_DEFAULT;
@@ -1229,6 +1281,34 @@ impl eframe::App for App {
             self.load_addons();
         }
 
+        // Language switch — intentionally stays at the top of the GUI.
+        egui::Panel::top("language_bar").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.strong(i18n::tr("Language"));
+                ui.separator();
+                let language = i18n::Language::current();
+                if ui
+                    .selectable_label(language == i18n::Language::Russian, "Русский")
+                    .clicked()
+                {
+                    self.set_language(i18n::Language::Russian);
+                    ctx.request_repaint();
+                }
+                if ui
+                    .selectable_label(language == i18n::Language::English, "English")
+                    .clicked()
+                {
+                    self.set_language(i18n::Language::English);
+                    ctx.request_repaint();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.weak(i18n::tr("Choose interface language"));
+                });
+            });
+            ui.add_space(4.0);
+        });
+
         // sidebar
         egui::Panel::left("sidebar").exact_size(150.0).show(ui, |ui| {
             ui.style_mut().spacing.item_spacing.y = 2.0;
@@ -1241,7 +1321,8 @@ impl eframe::App for App {
                 ("Settings", Page::Settings, "\u{2699}"),
             ] {
                 let selected = self.page == page;
-                let btn = egui::Button::new(format!("  {icon}  {label}")).fill(if selected { KBD_BG } else { CODE_BG }).min_size(egui::vec2(ui.available_width(), 44.0));
+                let localized_label = i18n::tr(label);
+                let btn = egui::Button::new(format!("  {icon}  {localized_label}")).fill(if selected { KBD_BG } else { CODE_BG }).min_size(egui::vec2(ui.available_width(), 44.0));
                 if ui.add(btn).clicked() {
                     self.page = page;
                 }
@@ -1249,7 +1330,7 @@ impl eframe::App for App {
             ui.add_space(8.0);
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 // install button
-                let install = egui::Button::new(egui::RichText::new("Install").strong().size(FONT_SIZE_NORMAL).color(egui::Color32::WHITE))
+                let install = egui::Button::new(egui::RichText::new(i18n::tr("Install")).strong().size(FONT_SIZE_NORMAL).color(egui::Color32::WHITE))
                     .fill(PRIMARY)
                     .min_size(egui::vec2(ui.available_width(), 36.0));
                 if ui.add_enabled(!self.processing, install).clicked() {
@@ -1257,7 +1338,7 @@ impl eframe::App for App {
                 }
                 ui.add_space(10.0);
                 // profile selector
-                ui.label(egui::RichText::new("Profile").size(FONT_SIZE_SMALL).color(FG_MUTED));
+                ui.label(egui::RichText::new(i18n::tr("Profile")).size(FONT_SIZE_SMALL).color(FG_MUTED));
                 ui.horizontal(|ui| {
                     let active_name = self.settings.active().map(|p| p.name.clone()).unwrap_or_default();
                     let names: Vec<String> = self.settings.profiles.keys().cloned().collect();
@@ -1275,7 +1356,7 @@ impl eframe::App for App {
                             }
                         }
                     });
-                    if ui.button("+").clicked() {
+                    if ui.button(i18n::tr("+")).clicked() {
                         self.open_new_profile_dialog();
                     }
                 });
@@ -1315,16 +1396,16 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add_space(20.0);
-                if ui.add(egui::Button::new("Deselect All").min_size(egui::vec2(120.0, 30.0))).clicked() {
+                if ui.add(egui::Button::new(i18n::tr("Deselect All")).min_size(egui::vec2(120.0, 30.0))).clicked() {
                     self.confirm = Some(ConfirmDialog {
-                        title: "Deselect All".to_string(),
-                        message: "Deselect all particle effects for every mod?".to_string(),
+                        title: i18n::tr("Deselect All").to_string(),
+                        message: i18n::tr("Deselect all particle effects for every mod?").to_string(),
                         action: ConfirmAction::DeselectAllParticles,
                     });
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(20.0);
-                    let label = if self.simple_particle_mode { "Simple Mode: ON" } else { "Simple Mode: OFF" };
+                    let label = if self.simple_particle_mode { i18n::tr("Simple Mode: ON") } else { i18n::tr("Simple Mode: OFF") };
                     let mut toggle = egui::Button::new(label).min_size(egui::vec2(150.0, 30.0));
                     if self.simple_particle_mode {
                         toggle = toggle.fill(PRIMARY);
@@ -1340,7 +1421,7 @@ impl App {
         ui.add_space(20.0);
         ui.horizontal(|ui| {
             ui.add_space(20.0);
-            ui.heading(egui::RichText::new("Particle Selection").size(FONT_SIZE_HEADER).strong().color(FG_DEFAULT));
+            ui.heading(egui::RichText::new(i18n::tr("Particle Selection")).size(FONT_SIZE_HEADER).strong().color(FG_DEFAULT));
         });
         ui.add_space(8.0);
 
@@ -1362,7 +1443,7 @@ impl App {
     fn conflict_matrix_ui(&mut self, ui: &mut egui::Ui) {
         let mods: Vec<String> = self.mod_particles.keys().cloned().collect();
         if mods.is_empty() {
-            ui.label("No particle mods. Drop a VPK, ZIP, or folder here!");
+            ui.label(i18n::tr("No particle mods. Drop a VPK, ZIP, or folder here!"));
             return;
         }
         let columns: Vec<String> = if self.simple_particle_mode {
@@ -1377,8 +1458,8 @@ impl App {
 
         egui::Grid::new("conflict_matrix").num_columns(num_cols).spacing(egui::vec2(6.0, 4.0)).striped(true).min_col_width(20.0).show(ui, |ui| {
             // header
-            ui.label("");
-            ui.label(egui::RichText::new("Select All").strong().color(FG_DEFAULT));
+            ui.label(i18n::tr(""));
+            ui.label(egui::RichText::new(i18n::tr("Select All")).strong().color(FG_DEFAULT));
             for col in &columns {
                 ui.label(egui::RichText::new(col.trim()).strong().color(FG_DEFAULT));
             }
@@ -1401,21 +1482,30 @@ impl App {
                         if should_check { checked_count += 1; }
                     }
                 }
-                let row_label = if total_count > 0 { format!("{mod_name} ({checked_count}/{total_count})") } else { mod_name.clone() };
+                let row_label = if total_count > 0 {
+    i18n::trf(
+        "{mod_name} ({checked_count}/{total_count})",
+        &[
+            ("mod_name", mod_name.clone()),
+            ("checked_count", checked_count.to_string()),
+            ("total_count", total_count.to_string()),
+        ],
+    )
+} else { mod_name.clone() };
                 let label_resp = ui.add(
                     egui::Label::new(egui::RichText::new(row_label).strong().color(FG_DEFAULT))
                         .sense(egui::Sense::click()),
                 );
                 label_resp.context_menu(|ui| self.particle_mod_context_menu(ui, &mod_name));
                 // Select All button
-                if ui.button("Select All").clicked() {
+                if ui.button(i18n::tr("Select All")).clicked() {
                     self.select_all_row(&mod_name);
                 }
                 for column_name in &columns_clone {
                     let col_name = column_name.trim().to_string();
                     let (should_enable, should_check) = calculate_particle_availability(&mod_name, &col_name, simple, &mod_particles_set, &saved);
                     if !should_enable {
-                        ui.label("");
+                        ui.label(i18n::tr(""));
                     } else {
                         let mut checked = should_check;
                         if matrix_checkbox(ui, &mut checked).changed() {
@@ -1485,7 +1575,7 @@ impl App {
         ui.add_space(20.0);
         ui.horizontal(|ui| {
             ui.add_space(20.0);
-            ui.heading(egui::RichText::new("Addon Management").size(FONT_SIZE_HEADER).strong().color(FG_DEFAULT));
+            ui.heading(egui::RichText::new(i18n::tr("Addon Management")).size(FONT_SIZE_HEADER).strong().color(FG_DEFAULT));
         });
         ui.add_space(8.0);
 
@@ -1494,15 +1584,15 @@ impl App {
             let ui = &mut cols[0];
             egui::Frame::group(ui.style()).fill(CODE_BG).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong("Available Addons");
+                    ui.strong(i18n::tr("Available Addons"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Open Folder").clicked() {
+                        if ui.button(i18n::tr("Open Folder")).clicked() {
                             self.open_addons_folder();
                         }
-                        if ui.button("\u{21BB}").clicked() {
+                        if ui.button(i18n::tr("\u{21BB}")).clicked() {
                             self.load_addons();
                         }
-                        ui.add(egui::TextEdit::singleline(&mut self.addon_search).hint_text("Search...").desired_width(150.0));
+                        ui.add(egui::TextEdit::singleline(&mut self.addon_search).hint_text(i18n::tr("Search...")).desired_width(150.0));
                     });
                 });
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1521,7 +1611,7 @@ impl App {
                             continue;
                         }
                         ui.add_space(4.0);
-                        ui.label(egui::RichText::new(format!("\u{2500}\u{2500}\u{2500}\u{2500} {} \u{2500}\u{2500}\u{2500}\u{2500}", title_case(addon_type))).color(FG_MUTED).small());
+                        ui.label(egui::RichText::new(format!("\u{2500}\u{2500}\u{2500}\u{2500} {} \u{2500}\u{2500}\u{2500}\u{2500}", i18n::tr(&title_case(addon_type)))).color(FG_MUTED).small());
                         for info in list {
                             if !search.is_empty() && !info.addon_name.to_lowercase().contains(&search) {
                                 continue;
@@ -1535,7 +1625,7 @@ impl App {
                         .unwrap_or(false)
                     {
                         ui.add_space(4.0);
-                        ui.label(egui::RichText::new("\u{2500}\u{2500}\u{2500}\u{2500} Unknown Addons \u{2500}\u{2500}\u{2500}\u{2500}").color(FG_MUTED).small());
+                        ui.label(egui::RichText::new(format!("\u{2500}\u{2500}\u{2500}\u{2500} {} \u{2500}\u{2500}\u{2500}\u{2500}", i18n::tr("Unknown Addons"))).color(FG_MUTED).small());
                         for info in &groups["unknown"] {
                             if !search.is_empty() && !info.addon_name.to_lowercase().contains(&search) {
                                 continue;
@@ -1550,7 +1640,7 @@ impl App {
             ui.add_space(4.0);
             egui::Frame::group(ui.style()).fill(CODE_BG).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong("Addon Details");
+                    ui.strong(i18n::tr("Addon Details"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(if self.details_collapsed { "\u{25A1}" } else { "\u{2212}" }).clicked() {
                             self.details_collapsed = !self.details_collapsed;
@@ -1568,12 +1658,12 @@ impl App {
             let ui = &mut cols[1];
             egui::Frame::group(ui.style()).fill(CODE_BG).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong("Load Order (Drag to Reorder)");
+                    ui.strong(i18n::tr("Load Order (Drag to Reorder)"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Deselect All").clicked() {
+                        if ui.button(i18n::tr("Deselect All")).clicked() {
                             self.confirm = Some(ConfirmDialog {
-                                title: "Deselect All".to_string(),
-                                message: "Remove all mods from the load order?".to_string(),
+                                title: i18n::tr("Deselect All").to_string(),
+                                message: i18n::tr("Remove all mods from the load order?").to_string(),
                                 action: ConfirmAction::DeselectAllAddons,
                             });
                         }
@@ -1597,10 +1687,10 @@ impl App {
                         }
                         // simple reorder with buttons
                         ui.horizontal(|ui| {
-                            if ui.small_button("\u{25B2}").clicked() && pos > 0 {
+                            if ui.small_button(i18n::tr("\u{25B2}")).clicked() && pos > 0 {
                                 move_op = Some((pos, pos - 1));
                             }
-                            if ui.small_button("\u{25BC}").clicked() && pos + 1 < total {
+                            if ui.small_button(i18n::tr("\u{25BC}")).clicked() && pos + 1 < total {
                                 move_op = Some((pos, pos + 1));
                             }
                         });
@@ -1614,7 +1704,7 @@ impl App {
                         self.toggle_addon_checked(&name, false);
                     }
                     if has_conflicts {
-                        ui.label(egui::RichText::new("Conflicts detected, hover over \u{26A0} for details").color(WARNING));
+                        ui.label(egui::RichText::new(i18n::tr("Conflicts detected, hover over ⚠ for details")).color(WARNING));
                     }
                 });
             });
@@ -1672,11 +1762,11 @@ impl App {
 
     fn addon_context_menu(&mut self, ui: &mut egui::Ui, info: &AddonInfo) {
         let name = info.addon_name.clone();
-        if ui.button("Edit mod.json").clicked() {
+        if ui.button(i18n::tr("Edit mod.json")).clicked() {
             self.open_modjson_editor(info);
             ui.close();
         }
-        if ui.button("Export as VPK").clicked() {
+        if ui.button(i18n::tr("Export as VPK")).clicked() {
             self.export_addon = Some(info.file_path.clone());
             self.export_name = info.file_path.replace(' ', "_");
             self.show_export_dialog = true;
@@ -1684,19 +1774,19 @@ impl App {
         }
         ui.separator();
         let enabled = self.load_order.contains(&name);
-        if ui.add_enabled(!enabled, egui::Button::new("Enable")).clicked() {
+        if ui.add_enabled(!enabled, egui::Button::new(i18n::tr("Enable"))).clicked() {
             self.toggle_addon_checked(&name, true);
             ui.close();
         }
-        if ui.add_enabled(enabled, egui::Button::new("Disable")).clicked() {
+        if ui.add_enabled(enabled, egui::Button::new(i18n::tr("Disable"))).clicked() {
             self.toggle_addon_checked(&name, false);
             ui.close();
         }
         ui.separator();
-        if ui.button("Delete").clicked() {
+        if ui.button(i18n::tr("Delete")).clicked() {
             self.confirm = Some(ConfirmDialog {
-                title: "Delete Addon".to_string(),
-                message: format!("Permanently delete addon '{name}'? This cannot be undone."),
+                title: i18n::tr("Delete Addon").to_string(),
+                message: i18n::trf("Permanently delete addon '{name}'? This cannot be undone.", &[("name", name.to_string())]),
                 action: ConfirmAction::DeleteAddons(vec![name.clone()]),
             });
             ui.close();
@@ -1706,16 +1796,16 @@ impl App {
     fn particle_mod_context_menu(&mut self, ui: &mut egui::Ui, mod_name: &str) {
         let url = self.mod_urls.get(mod_name).cloned();
         if let Some(url) = url {
-            if ui.button("Open mod page").clicked() {
+            if ui.button(i18n::tr("Open mod page")).clicked() {
                 let _ = open::that(url);
                 ui.close();
             }
             ui.separator();
         }
-        if ui.button("Delete").clicked() {
+        if ui.button(i18n::tr("Delete")).clicked() {
             self.confirm = Some(ConfirmDialog {
-                title: "Delete Particle Mod".to_string(),
-                message: format!("Permanently delete particle mod '{mod_name}'? This cannot be undone."),
+                title: i18n::tr("Delete Particle Mod").to_string(),
+                message: i18n::trf("Permanently delete particle mod '{mod_name}'? This cannot be undone.", &[("mod_name", mod_name.to_string())]),
                 action: ConfirmAction::DeleteParticles(mod_name.to_string()),
             });
             ui.close();
@@ -1724,12 +1814,12 @@ impl App {
 
     fn addon_details_ui(&mut self, ui: &mut egui::Ui) {
         let Some(name) = self.selected_addon.clone() else {
-            ui.label("Select an addon to view details");
+            ui.label(i18n::tr("Select an addon to view details"));
             return;
         };
         let info = self.find_addon_info(&name);
         let Some(info) = info else {
-            ui.label("Select an addon to view details");
+            ui.label(i18n::tr("Select an addon to view details"));
             return;
         };
         ui.label(egui::RichText::new(&info.addon_name).size(16.0).strong());
@@ -1742,28 +1832,28 @@ impl App {
         ui.separator();
         if let Some(v) = &info.version {
             if !v.is_empty() {
-                ui.label(egui::RichText::new(format!("Version: {v}")).color(FG_MUTED));
+                ui.label(egui::RichText::new(i18n::trf("Version: {v}", &[("v", v.to_string())])).color(FG_MUTED));
             }
         }
-        ui.label(&info.description);
+        ui.label(i18n::tr(&info.description));
         if let Some(link) = &info.gamebanana_link {
             if link.starts_with("https://gamebanana.com") {
-                if ui.link("View on GameBanana").clicked() {
+                if ui.link(i18n::tr("View on GameBanana")).clicked() {
                     let _ = open::that(link);
                 }
             }
         }
         if !info.contents.is_empty() {
-            ui.label(egui::RichText::new("Contains:").strong());
+            ui.label(egui::RichText::new(i18n::tr("Contains:")).strong());
             for c in &info.contents {
-                ui.label(format!("\u{2022} {c}"));
+                ui.label(format!("\u{2022} {}", i18n::tr(c)));
             }
         }
         ui.horizontal(|ui| {
-            if ui.button("Edit mod.json").clicked() {
+            if ui.button(i18n::tr("Edit mod.json")).clicked() {
                 self.open_modjson_editor(&info);
             }
-            if ui.button("Export as VPK").clicked() {
+            if ui.button(i18n::tr("Export as VPK")).clicked() {
                 self.export_addon = Some(info.file_path.clone());
                 self.export_name = info.file_path.replace(' ', "_");
                 self.show_export_dialog = true;
@@ -1825,11 +1915,9 @@ impl App {
                 ui.add_space(20.0);
                 let mut preload = self.compvm_preload_room;
                 if ui
-                    .checkbox(&mut preload, "Install preload map")
+                    .checkbox(&mut preload, i18n::tr("Install preload map"))
                     .on_hover_text(
-                        "Copies preload_room.bsp into tf/maps and adds\n\
-                         `map_background preload_room; wait 10; disconnect`\n\
-                         to autoexec.cfg so viewmodels preload with the game.",
+                        i18n::tr("Copies preload_room.bsp into tf/maps and adds\n`map_background preload_room; wait 10; disconnect`\nto autoexec.cfg so viewmodels preload with the game."),
                     )
                     .changed()
                 {
@@ -1838,8 +1926,8 @@ impl App {
                 }
                 let mut auto = self.compvm_auto_install;
                 if ui
-                    .checkbox(&mut auto, "Install after generating")
-                    .on_hover_text("Automatically pack and install the generated addon with the preloader.")
+                    .checkbox(&mut auto, i18n::tr("Install after generating"))
+                    .on_hover_text(i18n::tr("Automatically pack and install the generated addon with the preloader."))
                     .changed()
                 {
                     self.compvm_auto_install = auto;
@@ -1847,7 +1935,7 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(20.0);
                     let install = egui::Button::new(
-                        egui::RichText::new("Install Viewmodels")
+                        egui::RichText::new(i18n::tr("Install Viewmodels"))
                             .strong()
                             .size(FONT_SIZE_NORMAL)
                             .color(egui::Color32::WHITE),
@@ -1857,12 +1945,11 @@ impl App {
                     if ui.add_enabled(!self.processing, install).clicked() {
                         self.start_compvm_install();
                     }
-                    let uninstall = egui::Button::new("Uninstall").min_size(egui::vec2(110.0, 34.0));
+                    let uninstall = egui::Button::new(i18n::tr("Uninstall")).min_size(egui::vec2(110.0, 34.0));
                     if ui.add_enabled(!self.processing, uninstall).clicked() {
                         self.confirm = Some(ConfirmDialog {
-                            title: "Uninstall Viewmodels".to_string(),
-                            message: "Remove the competitive viewmodels addon and the preload map from the game?"
-                                .to_string(),
+                            title: i18n::tr("Uninstall Viewmodels").to_string(),
+                            message: i18n::tr("Remove the competitive viewmodels addon and the preload map from the game?").to_string(),
                             action: ConfirmAction::UninstallCompVm,
                         });
                     }
@@ -1876,7 +1963,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.add_space(20.0);
             ui.heading(
-                egui::RichText::new("Competitive Viewmodels")
+                egui::RichText::new(i18n::tr("Competitive Viewmodels"))
                     .size(FONT_SIZE_HEADER)
                     .strong()
                     .color(FG_DEFAULT),
@@ -1886,7 +1973,7 @@ impl App {
             ui.add_space(20.0);
             ui.label(
                 egui::RichText::new(
-                    "Hide selected viewmodels and their animations, then install them as a normal preloader addon. Hover an option to preview it.",
+                    i18n::tr("Hide selected viewmodels and their animations, then install them as a normal preloader addon. Hover an option to preview it."),
                 )
                 .size(FONT_SIZE_SMALL)
                 .color(FG_MUTED),
@@ -1906,10 +1993,11 @@ impl App {
                     ui.add_space(20.0);
                     for (index, class) in CLASSES.iter().enumerate() {
                         let changed = class_changed(class, &self.compvm_selections);
+                        let localized_class = i18n::tr(class.name);
                         let label = if changed {
-                            format!("{} \u{2022}", class.name)
+                            format!("{localized_class} \u{2022}")
                         } else {
-                            class.name.to_string()
+                            localized_class
                         };
                         let mut button =
                             egui::Button::new(egui::RichText::new(label).size(FONT_SIZE_NORMAL))
@@ -1924,7 +2012,7 @@ impl App {
                     }
                     ui.add_space(12.0);
                     ui.label(
-                        egui::RichText::new(format!("{selected_classes} class(es) selected"))
+                        egui::RichText::new(i18n::trf("{selected_classes} class(es) selected", &[("selected_classes", selected_classes.to_string())]))
                             .size(FONT_SIZE_SMALL)
                             .color(if selected_classes == 0 { WARNING } else { FG_LIGHTER }),
                     );
@@ -1950,7 +2038,7 @@ impl App {
                             .inner_margin(10.0)
                             .show(left, |ui| {
                                 ui.label(
-                                    egui::RichText::new(group.title)
+                                    egui::RichText::new(i18n::tr(group.title))
                                         .strong()
                                         .color(FG_DEFAULT),
                                 );
@@ -1966,7 +2054,7 @@ impl App {
                                         .unwrap_or(option.default_checked);
                                     let response = ui.add_enabled(
                                         option.enabled,
-                                        egui::Checkbox::new(&mut checked, option.label),
+                                        egui::Checkbox::new(&mut checked, i18n::tr(option.label)),
                                     );
                                     if response.hovered() {
                                         self.compvm_guide = Some(option.guide.to_string());
@@ -2002,13 +2090,13 @@ impl App {
                         .show(right, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new("Guide").strong().color(FG_DEFAULT),
+                                    egui::RichText::new(i18n::tr("Guide")).strong().color(FG_DEFAULT),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.label(
-                                            egui::RichText::new(class.name)
+                                            egui::RichText::new(i18n::tr(class.name))
                                                 .size(FONT_SIZE_SMALL)
                                                 .color(FG_MUTED),
                                         );
@@ -2038,7 +2126,7 @@ impl App {
                                     }
                                     None => {
                                         ui.label(
-                                            egui::RichText::new("Preview unavailable")
+                                            egui::RichText::new(i18n::tr("Preview unavailable"))
                                                 .color(FG_LIGHTER),
                                         );
                                     }
@@ -2049,13 +2137,13 @@ impl App {
                                     .map(|option| option.label)
                                     .unwrap_or("Preview");
                                 ui.label(
-                                    egui::RichText::new(caption)
+                                    egui::RichText::new(i18n::tr(caption))
                                         .size(FONT_SIZE_NORMAL)
                                         .color(FG_DEFAULT),
                                 );
                             } else {
                                 ui.label(
-                                    egui::RichText::new("Hover an option to see its guide image.")
+                                    egui::RichText::new(i18n::tr("Hover an option to see its guide image."))
                                         .color(FG_MUTED),
                                 );
                             }
@@ -2072,10 +2160,9 @@ impl App {
                 ui.add_space(20.0);
                 let mut auto = self.laser_auto_install;
                 if ui
-                    .checkbox(&mut auto, "Install after applying")
+                    .checkbox(&mut auto, i18n::tr("Install after applying"))
                     .on_hover_text(
-                        "Automatically pack the Laser Trail addon into the preloader VPK\n\
-                         and add it to the top of the load order.",
+                        i18n::tr("Automatically pack the Laser Trail addon into the preloader VPK and add it to the top of the load order."),
                     )
                     .changed()
                 {
@@ -2084,7 +2171,7 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(20.0);
                     let apply = egui::Button::new(
-                        egui::RichText::new("Apply")
+                        egui::RichText::new(i18n::tr("Apply"))
                             .strong()
                             .size(FONT_SIZE_NORMAL)
                             .color(egui::Color32::WHITE),
@@ -2097,34 +2184,31 @@ impl App {
                     {
                         self.start_laser_apply();
                     }
-                    let uninstall = egui::Button::new("Uninstall").min_size(egui::vec2(110.0, 34.0));
+                    let uninstall = egui::Button::new(i18n::tr("Uninstall")).min_size(egui::vec2(110.0, 34.0));
                     if ui.add_enabled(!self.processing, uninstall).clicked() {
                         self.confirm = Some(ConfirmDialog {
-                            title: "Uninstall Laser Trail".to_string(),
-                            message: "Remove the generated laser trail addon and rebuild the preloader without it?"
-                                .to_string(),
+                            title: i18n::tr("Uninstall Laser Trail").to_string(),
+                            message: i18n::tr("Remove the generated laser trail addon and rebuild the preloader without it?").to_string(),
                             action: ConfirmAction::UninstallLaserTrail,
                         });
                     }
-                    let reset = egui::Button::new("Restore Original").min_size(egui::vec2(140.0, 34.0));
+                    let reset = egui::Button::new(i18n::tr("Restore Original")).min_size(egui::vec2(140.0, 34.0));
                     if ui.add_enabled(!self.processing, reset).clicked() {
                         self.confirm = Some(ConfirmDialog {
-                            title: "Restore Original Laser Trail".to_string(),
-                            message: "Restore the bundled rockettrail.pcf files and discard every \
-                                      thickness/length/brightness/colour change?"
-                                .to_string(),
+                            title: i18n::tr("Restore Original Laser Trail").to_string(),
+                            message: i18n::tr("Restore the bundled rockettrail.pcf files and discard every thickness/length/brightness/colour change?").to_string(),
                             action: ConfirmAction::ResetLaserTrail,
                         });
                     }
                     if ui
-                        .add_enabled(!self.processing, egui::Button::new("Reload"))
+                        .add_enabled(!self.processing, egui::Button::new(i18n::tr("Reload")))
                         .clicked()
                     {
                         self.reload_laser_state();
-                        self.laser_status = "Reloaded from the addon.".to_string();
+                        self.laser_status = i18n::tr("Reloaded from the addon.").to_string();
                     }
                     if ui
-                        .add_enabled(!self.processing, egui::Button::new("Open Folder"))
+                        .add_enabled(!self.processing, egui::Button::new(i18n::tr("Open Folder")))
                         .clicked()
                     {
                         match lasertrail::ensure_addon(&self.config.addons_dir) {
@@ -2140,7 +2224,7 @@ impl App {
                 ui.add_space(20.0);
                 let color = if self.laser_error.is_some() { DANGER } else { FG_MUTED };
                 ui.label(
-                    egui::RichText::new(&self.laser_status)
+                    egui::RichText::new(i18n::tr(&self.laser_status))
                         .size(FONT_SIZE_SMALL)
                         .color(color),
                 );
@@ -2153,7 +2237,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.add_space(20.0);
             ui.heading(
-                egui::RichText::new("Laser Trail")
+                egui::RichText::new(i18n::tr("Laser Trail"))
                     .size(FONT_SIZE_HEADER)
                     .strong()
                     .color(FG_DEFAULT),
@@ -2163,8 +2247,7 @@ impl App {
             ui.add_space(20.0);
             ui.label(
                 egui::RichText::new(
-                    "Tune the laser projectile trails from laser-trail_tf2. The result is written to a normal \
-                     preloader addon and installed at the top of the load order.",
+                    i18n::tr("Tune the laser projectile trails from laser-trail_tf2. The result is written to a normal preloader addon and installed at the top of the load order."),
                 )
                 .size(FONT_SIZE_SMALL)
                 .color(FG_MUTED),
@@ -2175,14 +2258,14 @@ impl App {
         if let Some(error) = &self.laser_error {
             ui.horizontal(|ui| {
                 ui.add_space(20.0);
-                ui.label(egui::RichText::new(error).color(DANGER));
+                ui.label(egui::RichText::new(i18n::tr(error)).color(DANGER));
             });
             return;
         }
         let Some(state) = self.laser_state.clone() else {
             ui.horizontal(|ui| {
                 ui.add_space(20.0);
-                ui.label(egui::RichText::new("Laser trail files are not loaded.").color(WARNING));
+                ui.label(egui::RichText::new(i18n::tr("Laser trail files are not loaded.")).color(WARNING));
             });
             return;
         };
@@ -2194,40 +2277,48 @@ impl App {
             ui.vertical(|ui| {
                 ui.set_max_width(760.0);
                 ui.group(|ui| {
-                    ui.strong("Currently applied in PCF");
+                    ui.strong(i18n::tr("Currently applied in PCF"));
                     ui.add_space(4.0);
                     egui::Grid::new("laser_current_settings")
                         .num_columns(2)
                         .spacing([24.0, 4.0])
                         .show(ui, |ui| {
-                            ui.label("Thickness");
-                            ui.label(format!(
-                                "core {:.3}; widest halo {:.3}",
-                                state.core_radius, state.widest_radius
+                            ui.label(i18n::tr("Thickness"));
+                            ui.label(i18n::trf(
+                                "core {core:.3}; widest halo {widest:.3}",
+                                &[
+                                    ("core", state.core_radius.to_string()),
+                                    ("widest", state.widest_radius.to_string()),
+                                ],
                             ));
                             ui.end_row();
 
-                            ui.label("Trail length");
-                            ui.label(format!(
-                                "{:.3}–{:.3} s; tail ≈ {:.0} units",
-                                state.lifetime_min,
-                                state.lifetime_max,
-                                state.lifetime_max * lasertrail::ROCKET_SPEED
+                            ui.label(i18n::tr("Trail length"));
+                            ui.label(i18n::trf(
+                                "{min:.3}–{max:.3} s; tail ≈ {units:.0} units",
+                                &[
+                                    ("min", state.lifetime_min.to_string()),
+                                    ("max", state.lifetime_max.to_string()),
+                                    ("units", (state.lifetime_max * lasertrail::ROCKET_SPEED).to_string()),
+                                ],
                             ));
                             ui.end_row();
 
-                            ui.label("Brightness");
-                            ui.label(format!(
-                                "core {:.3}; halo {:.3}",
-                                state.core_alpha, state.halo_alpha
+                            ui.label(i18n::tr("Brightness"));
+                            ui.label(i18n::trf(
+                                "core {core:.3}; halo {halo:.3}",
+                                &[
+                                    ("core", state.core_alpha.to_string()),
+                                    ("halo", state.halo_alpha.to_string()),
+                                ],
                             ));
                             ui.end_row();
 
-                            ui.label("Density");
-                            ui.label(format!("{:.3} particles/s", state.rate));
+                            ui.label(i18n::tr("Density"));
+                            ui.label(i18n::trf("{rate:.3} particles/s", &[("rate", state.rate.to_string())]));
                             ui.end_row();
 
-                            ui.label("Colour");
+                            ui.label(i18n::tr("Colour"));
                             ui.horizontal(|ui| {
                                 let color = egui::Color32::from_rgb(
                                     state.base_color[0],
@@ -2255,8 +2346,7 @@ impl App {
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(
-                            "All controls show currently applied values read back from PCF. Change a value and press Apply; \
-                             the PCFs are read back again so the sliders match what was saved.",
+                            i18n::tr("All controls show currently applied values read back from PCF. Change a value and press Apply; the PCFs are read back again so the sliders match what was saved."),
                         )
                         .size(FONT_SIZE_SMALL)
                         .color(FG_MUTED),
@@ -2285,13 +2375,13 @@ impl App {
 
                         // ---- thickness ----
                         ui.add_space(6.0);
-                        ui.heading("Beam thickness (widest halo)");
+                        ui.heading(i18n::tr("Beam thickness (widest halo)"));
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::Slider::new(&mut self.laser_scale, 0.05..=12.0)
                                     .step_by(0.01)
                                     .fixed_decimals(3)
-                                    .text("widest"),
+                                    .text(i18n::tr("widest")),
                             );
                             ui.add(
                                 egui::DragValue::new(&mut self.laser_scale)
@@ -2301,32 +2391,35 @@ impl App {
                             );
                         });
                         ui.label(
-                            egui::RichText::new(format!(
-                                "core {:.3} → {:.3}     halo {:.3} → {:.3}; pending scale {pending_scale:.3}×",
-                                state.core_radius,
-                                state.core_radius * pending_scale,
-                                state.widest_radius,
-                                state.widest_radius * pending_scale,
+                            egui::RichText::new(i18n::trf(
+                                "core {core:.3} → {core_target:.3}     halo {halo:.3} → {halo_target:.3}; pending scale {pending_scale:.3}×",
+                                &[
+                                    ("core", state.core_radius.to_string()),
+                                    ("core_target", (state.core_radius * pending_scale).to_string()),
+                                    ("halo", state.widest_radius.to_string()),
+                                    ("halo_target", (state.widest_radius * pending_scale).to_string()),
+                                    ("pending_scale", pending_scale.to_string()),
+                                ],
                             ))
                             .color(FG_MUTED),
                         );
 
                         // ---- length ----
                         ui.add_space(10.0);
-                        ui.heading("Trail length");
+                        ui.heading(i18n::tr("Trail length"));
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::Slider::new(&mut self.laser_lifetime, 0.5..=5.0)
                                     .step_by(0.05)
                                     .fixed_decimals(2)
-                                    .text("s"),
+                                    .text(i18n::tr("s")),
                             );
                             ui.add(
                                 egui::DragValue::new(&mut self.laser_lifetime)
                                     .speed(0.05)
                                     .range(0.5..=5.0)
                                     .fixed_decimals(2)
-                                    .suffix(" s"),
+                                    .suffix(i18n::tr(" s")),
                             );
                         });
                         let ratio = if state.lifetime_max > 0.0 {
@@ -2335,20 +2428,22 @@ impl App {
                             1.0 / 1.2
                         };
                         ui.label(
-                            egui::RichText::new(format!(
-                                "tail ≈ {:.0} units ({:.0} m); lifetime {:.2}–{:.2} s at ~{:.0} u/s",
-                                self.laser_lifetime * lasertrail::ROCKET_SPEED,
-                                self.laser_lifetime * lasertrail::ROCKET_SPEED / 39.37,
-                                self.laser_lifetime * ratio,
-                                self.laser_lifetime,
-                                lasertrail::ROCKET_SPEED
+                            egui::RichText::new(i18n::trf(
+                                "tail ≈ {units:.0} units ({meters:.0} m); lifetime {min:.2}–{max:.2} s at ~{speed:.0} u/s",
+                                &[
+                                    ("units", (self.laser_lifetime * lasertrail::ROCKET_SPEED).to_string()),
+                                    ("meters", (self.laser_lifetime * lasertrail::ROCKET_SPEED / 39.37).to_string()),
+                                    ("min", (self.laser_lifetime * ratio).to_string()),
+                                    ("max", self.laser_lifetime.to_string()),
+                                    ("speed", lasertrail::ROCKET_SPEED.to_string()),
+                                ],
                             ))
                             .color(FG_MUTED),
                         );
 
                         // ---- brightness ----
                         ui.add_space(10.0);
-                        ui.heading("Brightness / glow (core)");
+                        ui.heading(i18n::tr("Brightness / glow (core)"));
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::Slider::new(&mut self.laser_alpha, 0.0..=1.0)
@@ -2368,25 +2463,28 @@ impl App {
                             1.0
                         };
                         ui.label(
-                            egui::RichText::new(format!(
-                                "core {:.3} → {:.3}     halo {:.3} → {:.3}; pending scale {alpha_scale:.3}×",
-                                state.core_alpha,
-                                self.laser_alpha.clamp(0.0, 1.0),
-                                state.halo_alpha,
-                                (state.halo_alpha * alpha_scale).min(1.0)
+                            egui::RichText::new(i18n::trf(
+                                "core {core:.3} → {core_target:.3}     halo {halo:.3} → {halo_target:.3}; pending scale {alpha_scale:.3}×",
+                                &[
+                                    ("core", state.core_alpha.to_string()),
+                                    ("core_target", self.laser_alpha.clamp(0.0, 1.0).to_string()),
+                                    ("halo", state.halo_alpha.to_string()),
+                                    ("halo_target", (state.halo_alpha * alpha_scale).min(1.0).to_string()),
+                                    ("alpha_scale", alpha_scale.to_string()),
+                                ],
                             ))
                             .color(FG_MUTED),
                         );
 
                         // ---- density ----
                         ui.add_space(10.0);
-                        ui.heading("Density (jitter)");
+                        ui.heading(i18n::tr("Density (jitter)"));
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::Slider::new(&mut self.laser_rate, 8.0..=128.0)
                                     .step_by(1.0)
                                     .fixed_decimals(0)
-                                    .text("particles/s"),
+                                    .text(i18n::tr("particles/s")),
                             );
                             ui.add(
                                 egui::DragValue::new(&mut self.laser_rate)
@@ -2396,23 +2494,23 @@ impl App {
                             );
                         });
                         ui.label(
-                            egui::RichText::new(format!(
-                                "currently {:.0}; lower is smoother, higher follows the path more closely (default 32)",
-                                state.rate
+                            egui::RichText::new(i18n::trf(
+                                "currently {rate:.0}; lower is smoother, higher follows the path more closely (default 32)",
+                                &[("rate", state.rate.to_string())],
                             ))
                             .color(FG_MUTED),
                         );
 
                         // ---- colour ----
                         ui.add_space(10.0);
-                        ui.heading("Colour");
+                        ui.heading(i18n::tr("Colour"));
                         ui.horizontal(|ui| {
                             ui.color_edit_button_srgb(&mut self.laser_color);
                             ui.label(format!(
                                 "#{:02X}{:02X}{:02X}",
                                 self.laser_color[0], self.laser_color[1], self.laser_color[2]
                             ));
-                            if ui.button("as in file").clicked() {
+                            if ui.button(i18n::tr("as in file")).clicked() {
                                 self.laser_color = state.base_color;
                             }
                         });
@@ -2427,7 +2525,7 @@ impl App {
                                 ("White", [235, 240, 255]),
                             ] {
                                 if ui
-                                    .selectable_label(self.laser_color == rgb, name)
+                                    .selectable_label(self.laser_color == rgb, i18n::tr(name))
                                     .clicked()
                                 {
                                     self.laser_color = rgb;
@@ -2437,7 +2535,7 @@ impl App {
 
                         // ---- preview ----
                         ui.add_space(10.0);
-                        ui.heading("Preview");
+                        ui.heading(i18n::tr("Preview"));
                         draw_laser_beam(
                             ui,
                             self.laser_color,
@@ -2447,7 +2545,7 @@ impl App {
 
                         // ---- layers ----
                         ui.add_space(10.0);
-                        egui::CollapsingHeader::new("Layers")
+                        egui::CollapsingHeader::new(i18n::tr("Layers"))
                             .default_open(true)
                             .show(ui, |ui| {
                                 egui::Grid::new("laser_layers")
@@ -2455,11 +2553,11 @@ impl App {
                                     .striped(true)
                                     .spacing([18.0, 4.0])
                                     .show(ui, |ui| {
-                                        ui.strong("Layer");
-                                        ui.strong("Radius");
-                                        ui.strong("Becomes");
-                                        ui.strong("Alpha");
-                                        ui.strong("Max");
+                                        ui.strong(i18n::tr("Layer"));
+                                        ui.strong(i18n::tr("Radius"));
+                                        ui.strong(i18n::tr("Becomes"));
+                                        ui.strong(i18n::tr("Alpha"));
+                                        ui.strong(i18n::tr("Max"));
                                         ui.end_row();
                                         for layer in &state.layers {
                                             ui.label(&layer.name);
@@ -2480,22 +2578,19 @@ impl App {
 
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button("Reset sliders").clicked() {
+                            if ui.button(i18n::tr("Reset sliders")).clicked() {
                                 self.laser_scale = state.widest_radius.max(1e-4);
                                 self.laser_alpha = state.core_alpha.clamp(0.0, 1.0);
                                 self.laser_lifetime = state.lifetime_max;
                                 self.laser_rate = state.rate;
                                 self.laser_color = state.base_color;
                                 self.laser_status =
-                                    "Sliders reset to the current file values.".to_string();
+                                    i18n::tr("Sliders reset to the current file values.").to_string();
                             }
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "Addon folder: {}",
-                                    self.config
-                                        .addons_dir
-                                        .join(lasertrail::ADDON_FOLDER)
-                                        .display()
+                                egui::RichText::new(i18n::trf(
+                                    "Addon folder: {path}",
+                                    &[("path", self.config.addons_dir.join(lasertrail::ADDON_FOLDER).display().to_string())],
                                 ))
                                 .size(FONT_SIZE_SMALL)
                                 .color(FG_LIGHTER),
@@ -2511,25 +2606,25 @@ impl App {
         ui.add_space(20.0);
         ui.horizontal(|ui| {
             ui.add_space(20.0);
-            ui.heading(egui::RichText::new("Settings").size(FONT_SIZE_HEADER).strong().color(FG_DEFAULT));
+            ui.heading(egui::RichText::new(i18n::tr("Settings")).size(FONT_SIZE_HEADER).strong().color(FG_DEFAULT));
         });
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(8.0);
             // profile group
-            egui::CollapsingHeader::new("Profile Settings").default_open(true).show(ui, |ui| {
+            egui::CollapsingHeader::new(i18n::tr("Profile Settings")).default_open(true).show(ui, |ui| {
                 let active_name = self.settings.active().map(|p| p.name.clone()).unwrap_or_default();
-                ui.label(egui::RichText::new(format!("Current profile: {active_name}")).color(FG_MUTED));
+                ui.label(egui::RichText::new(i18n::trf("Current profile: {active_name}", &[("active_name", active_name.clone())])).color(FG_MUTED));
                 ui.horizontal(|ui| {
-                    if ui.button("Edit Profile...").clicked() {
+                    if ui.button(i18n::tr("Edit Profile...")).clicked() {
                         self.open_edit_profile_dialog();
                     }
-                    if ui.button("Delete Profile").clicked() {
+                    if ui.button(i18n::tr("Delete Profile")).clicked() {
                         if self.settings.profiles.len() <= 1 {
-                            self.message_popup = Some(("Cannot Delete".to_string(), "You must have at least one profile.".to_string()));
+                            self.message_popup = Some((i18n::tr("Cannot Delete").to_string(), i18n::tr("You must have at least one profile.").to_string()));
                         } else {
                             self.confirm = Some(ConfirmDialog {
-                                title: "Delete Profile".to_string(),
-                                message: format!("Delete profile '{active_name}'? This cannot be undone."),
+                                title: i18n::tr("Delete Profile").to_string(),
+                                message: i18n::trf("Delete profile '{active_name}'? This cannot be undone.", &[("active_name", active_name.clone())]),
                                 action: ConfirmAction::DeleteProfile(active_name.clone()),
                             });
                         }
@@ -2537,74 +2632,77 @@ impl App {
                 });
             });
 
-            egui::CollapsingHeader::new("Preloader Settings").default_open(true).show(ui, |ui| {
+            egui::CollapsingHeader::new(i18n::tr("Preloader Settings")).default_open(true).show(ui, |ui| {
                 // checkboxes bound to active profile / settings
                 let mut console = self.settings.active().map(|p| p.show_console_on_startup).unwrap_or(true);
-                if ui.checkbox(&mut console, "Enable TF2 console on startup").changed() {
+                if ui.checkbox(&mut console, i18n::tr("Enable TF2 console on startup")).changed() {
                     if let Some(p) = self.active_profile_mut() { p.show_console_on_startup = console; }
                     self.save_settings();
                 }
                 let mut suppress = self.settings.suppress_update_notifications;
-                if ui.checkbox(&mut suppress, "Suppress update notifications").changed() {
+                if ui.checkbox(&mut suppress, i18n::tr("Suppress update notifications")).changed() {
                     self.settings.suppress_update_notifications = suppress;
                     self.save_settings();
                 }
                 let mut skip_popup = self.settings.skip_launch_options_popup;
-                if ui.checkbox(&mut skip_popup, "Suppress launch options reminder").changed() {
+                if ui.checkbox(&mut skip_popup, i18n::tr("Suppress launch options reminder")).changed() {
                     self.settings.skip_launch_options_popup = skip_popup;
                     self.save_settings();
                 }
                 let mut skip_cleanup = self.settings.skip_launch_options_cleanup_popup;
-                if ui.checkbox(&mut skip_cleanup, "Suppress launch options cleanup reminder").changed() {
+                if ui.checkbox(&mut skip_cleanup, i18n::tr("Suppress launch options cleanup reminder")).changed() {
                     self.settings.skip_launch_options_cleanup_popup = skip_cleanup;
                     self.save_settings();
                 }
             });
 
-            egui::CollapsingHeader::new("Advanced").default_open(false).show(ui, |ui| {
+            egui::CollapsingHeader::new(i18n::tr("Advanced")).default_open(false).show(ui, |ui| {
                 let mut paint = self.settings.active().map(|p| p.disable_paint_colors).unwrap_or(false);
-                if ui.checkbox(&mut paint, "Disable paint colors on cosmetics").changed() {
+                if ui.checkbox(&mut paint, i18n::tr("Disable paint colors on cosmetics")).changed() {
                     if let Some(p) = self.active_profile_mut() { p.disable_paint_colors = paint; }
                     self.save_settings();
                 }
                 let mut mdl = self.settings.active().map(|p| p.fix_mdl_paths).unwrap_or(true);
-                if ui.checkbox(&mut mdl, "Attempt to automatically fix broken models. Try disabling this first if something is broken!").changed() {
+                if ui.checkbox(&mut mdl, i18n::tr("Attempt to automatically fix broken models. Try disabling this first if something is broken!")).changed() {
                     if let Some(p) = self.active_profile_mut() { p.fix_mdl_paths = mdl; }
                     self.save_settings();
                 }
                 let mut skip_qp = self.settings.active().map(|p| p.skip_quickprecache).unwrap_or(false);
-                if ui.checkbox(&mut skip_qp, "Skip QuickPrecache (advanced users only! May cause model unloading for map props!)").changed() {
+                if ui.checkbox(&mut skip_qp, i18n::tr("Skip QuickPrecache (advanced users only! May cause model unloading for map props!)")).changed() {
                     if let Some(p) = self.active_profile_mut() { p.skip_quickprecache = skip_qp; }
                     self.save_settings();
                 }
             });
 
-            egui::CollapsingHeader::new("Recommended Mods").default_open(false).show(ui, |ui| {
+            egui::CollapsingHeader::new(i18n::tr("Recommended Mods")).default_open(false).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("Download cueki's Mods").clicked() {
+                    if ui.button(i18n::tr("Download cueki's Mods")).clicked() {
                         self.download_cueki_mods();
                     }
-                    ui.label(egui::RichText::new("TF2 particles + addons personally fixed to work with this preloader (~77 MB)").color(FG_MUTED));
+                    ui.label(egui::RichText::new(i18n::tr("TF2 particles + addons personally fixed to work with this preloader (~77 MB)")).color(FG_MUTED));
                 });
             });
 
-            egui::CollapsingHeader::new("Restore").default_open(false).show(ui, |ui| {
+            egui::CollapsingHeader::new(i18n::tr("Restore")).default_open(false).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let btn = egui::Button::new(egui::RichText::new("Restore Game Files").strong()).fill(DANGER);
+                    let btn = egui::Button::new(egui::RichText::new(i18n::tr("Restore Game Files")).strong()).fill(DANGER);
                     let enabled = InstallService::is_modified(Some(&self.tf_path));
                     if ui.add_enabled(enabled && !self.processing, btn).clicked() {
                         self.confirm = Some(ConfirmDialog {
-                            title: "Confirm Restore".to_string(),
-                            message: format!("This will revert all changes made to {} by this app.\nAre you sure?", self.settings.active().map(|p| p.name.clone()).unwrap_or_default()),
+                            title: i18n::tr("Confirm Restore").to_string(),
+                            message: i18n::trf(
+    "This will revert all changes made to {name} by this app.\nAre you sure?",
+    &[("name", self.settings.active().map(|p| p.name.clone()).unwrap_or_default())],
+),
                             action: ConfirmAction::Restore,
                         });
                     }
-                    ui.label(egui::RichText::new("Remove all installed mods and restore the game to its original state.").color(FG_MUTED));
+                    ui.label(egui::RichText::new(i18n::tr("Remove all installed mods and restore the game to its original state.")).color(FG_MUTED));
                 });
             });
 
             ui.add_space(12.0);
-            ui.label(egui::RichText::new(format!("Version: {VERSION}")).color(FG_LIGHTER));
+            ui.label(egui::RichText::new(i18n::trf("Version: {VERSION}", &[("VERSION", VERSION.to_string())])).color(FG_LIGHTER));
         });
     }
 
@@ -2612,19 +2710,19 @@ impl App {
         let config = self.config.clone();
         let (tx, rx) = channel::<Message>();
         self.processing = true;
-        self.progress_title = "Downloading Mods".to_string();
+        self.progress_title = i18n::tr("Downloading Mods").to_string();
         self.progress = 0;
-        self.progress_message = "Downloading cueki's mods (~77 MB)...".to_string();
+        self.progress_message = i18n::tr("Downloading cueki's mods (~77 MB)...").to_string();
         self.progress_rx = Some(rx);
         std::thread::spawn(move || {
             match crate::core::download_mods::check_mods(&config, false) {
                 Some(update) => {
                     match crate::core::download_mods::download_mods(&config, &update) {
-                        Ok(()) => { let _ = tx.send(Message::Success("cueki's mods have been successfully downloaded and installed!".to_string(), false)); }
-                        Err(e) => { let _ = tx.send(Message::Error(format!("Failed to download mods: {e}"))); }
+                        Ok(()) => { let _ = tx.send(Message::Success(i18n::tr("cueki's mods have been successfully downloaded and installed!").to_string(), false)); }
+                        Err(e) => { let _ = tx.send(Message::Error(i18n::trf("Failed to download mods: {e}", &[("e", e.to_string())]))); }
                     }
                 }
-                None => { let _ = tx.send(Message::Success("cueki's mods are already installed and up to date!".to_string(), false)); }
+                None => { let _ = tx.send(Message::Success(i18n::tr("cueki's mods are already installed and up to date!").to_string(), false)); }
             }
             let _ = tx.send(Message::Finished);
         });
@@ -2660,38 +2758,39 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("First Time Setup").open(&mut open).collapsible(false).resizable(false).default_size([650.0, 580.0]).show(ctx, |ui| {
-            ui.heading("Welcome to the casual pre-loader!");
+        egui::Window::new(i18n::tr("First Time Setup")).open(&mut open).collapsible(false).resizable(false).default_size([650.0, 580.0]).show(ctx, |ui| {
+            ui.heading(i18n::tr("Welcome to the casual pre-loader!"));
             ui.add_space(8.0);
-            ui.label("Please select your Team Fortress 2 'tf' directory.\nThis is usually located in:\n\u{2022} Steam/steamapps/common/Team Fortress 2/tf/");
+            ui.label(i18n::tr("Please select your Team Fortress 2 'tf' directory.\nThis is usually located in:\n• Steam/steamapps/common/Team Fortress 2/tf/"));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.ftf_tf_path).hint_text("Select your tf/ directory...").desired_width(380.0));
-                if ui.button("Browse").clicked() {
+                ui.add(egui::TextEdit::singleline(&mut self.ftf_tf_path).hint_text(i18n::tr("Select your tf/ directory...")).desired_width(380.0));
+                if ui.button(i18n::tr("Browse")).clicked() {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                         self.ftf_tf_path = dir.to_string_lossy().to_string();
                         self.validate_ftf();
                     }
                 }
             });
-            if ui.button("Auto-Detect TF2 Installation").clicked() {
+            if ui.button(i18n::tr("Auto-Detect TF2 Installation")).clicked() {
                 match crate::core::sourcemod::auto_detect_sourcemod(Sourcemods::Tf2) {
                     Ok(p) => {
                         self.ftf_tf_path = p.to_string_lossy().to_string();
                         self.validate_ftf();
                     }
                     Err(_) => {
-                        self.ftf_validation = "Could not automatically detect TF2 installation.".to_string();
+                        self.ftf_validation = i18n::tr("Could not automatically detect TF2 installation.").to_string();
                     }
                 }
             }
-            ui.label(egui::RichText::new(&self.ftf_validation).color(if self.ftf_validation.contains("valid") { SUCCESS } else { DANGER }));
+            let validation_ok = self.ftf_validation == i18n::tr("Valid Source mod directory detected!");
+            ui.label(egui::RichText::new(i18n::tr(&self.ftf_validation)).color(if validation_ok { SUCCESS } else { DANGER }));
             ui.add_space(8.0);
             // import
-            ui.collapsing("Import Previous Settings", |ui| {
+            ui.collapsing(i18n::tr("Import Previous Settings"), |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Previous userdata folder:");
-                    if ui.button("Browse").clicked() {
+                    ui.label(i18n::tr("Previous userdata folder:"));
+                    if ui.button(i18n::tr("Browse")).clicked() {
                         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                             self.ftf_import_path = Some(dir);
                         }
@@ -2703,11 +2802,11 @@ impl App {
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
+                if ui.button(i18n::tr("Cancel")).clicked() {
                     self.show_first_time_setup = false;
                 }
                 let can_finish = !self.ftf_tf_path.is_empty() && std::path::Path::new(&self.ftf_tf_path).is_dir();
-                if ui.add_enabled(can_finish, egui::Button::new("Finish Setup")).clicked() {
+                if ui.add_enabled(can_finish, egui::Button::new(i18n::tr("Finish Setup"))).clicked() {
                     self.finish_first_time_setup();
                 }
             });
@@ -2720,11 +2819,11 @@ impl App {
     fn validate_ftf(&mut self) {
         let path = PathBuf::from(&self.ftf_tf_path);
         if !path.is_dir() {
-            self.ftf_validation = "Directory does not exist!".to_string();
+            self.ftf_validation = i18n::tr("Directory does not exist!").to_string();
         } else if !path.join("gameinfo.txt").is_file() {
-            self.ftf_validation = "gameinfo.txt not found - this doesn't appear to be a valid Source mod directory".to_string();
+            self.ftf_validation = i18n::tr("gameinfo.txt not found - this doesn't appear to be a valid Source mod directory").to_string();
         } else {
-            self.ftf_validation = "Valid Source mod directory detected!".to_string();
+            self.ftf_validation = i18n::tr("Valid Source mod directory detected!").to_string();
         }
     }
 
@@ -2732,7 +2831,7 @@ impl App {
         let tf_dir = match crate::core::sourcemod::diagnose_game_directory(Some(&PathBuf::from(self.ftf_tf_path.trim()))) {
             Ok(p) => p,
             Err(reason) => {
-                self.message_popup = Some(("Invalid Directory".to_string(), format!("The selected TF2 directory is not valid.\\n\\n{reason}")));
+                self.message_popup = Some((i18n::tr("Invalid Directory").to_string(), i18n::trf("The selected TF2 directory is not valid.\n\n{reason}", &[("reason", reason.to_string())])));
                 return;
             }
         };
@@ -2754,7 +2853,7 @@ impl App {
         self.profile_dialog_editing = None;
         self.profile_dialog_name = String::new();
         self.profile_dialog_path = String::new();
-        self.profile_dialog_sourcemod = "Team Fortress 2".to_string();
+        self.profile_dialog_sourcemod = i18n::tr("Team Fortress 2").to_string();
         self.show_profile_dialog = true;
     }
 
@@ -2773,32 +2872,32 @@ impl App {
             return;
         }
         let mut open = true;
-        let title = if self.profile_dialog_editing.is_some() { "Edit Profile" } else { "New Profile" };
+        let title = if self.profile_dialog_editing.is_some() { i18n::tr("Edit Profile") } else { i18n::tr("New Profile") };
         egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.label("Profile Name:");
-            ui.add(egui::TextEdit::singleline(&mut self.profile_dialog_name).hint_text("e.g. Main, Testing, Competitive...").desired_width(400.0));
-            ui.label("Sourcemod (For auto detection, optional):");
-            ui.add(egui::TextEdit::singleline(&mut self.profile_dialog_sourcemod).hint_text("e.g. Team Fortress 2...").desired_width(400.0));
-            ui.label("Game Directory:");
+            ui.label(i18n::tr("Profile Name:"));
+            ui.add(egui::TextEdit::singleline(&mut self.profile_dialog_name).hint_text(i18n::tr("e.g. Main, Testing, Competitive...")).desired_width(400.0));
+            ui.label(i18n::tr("Sourcemod (For auto detection, optional):"));
+            ui.add(egui::TextEdit::singleline(&mut self.profile_dialog_sourcemod).hint_text(i18n::tr("e.g. Team Fortress 2...")).desired_width(400.0));
+            ui.label(i18n::tr("Game Directory:"));
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.profile_dialog_path).hint_text("Select game directory containing gameinfo.txt...").desired_width(320.0));
-                if ui.button("Browse...").clicked() {
+                ui.add(egui::TextEdit::singleline(&mut self.profile_dialog_path).hint_text(i18n::tr("Select game directory containing gameinfo.txt...")).desired_width(320.0));
+                if ui.button(i18n::tr("Browse...")).clicked() {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                         self.profile_dialog_path = dir.to_string_lossy().to_string();
                     }
                 }
             });
-            if ui.button("Auto-Detect").clicked() {
+            if ui.button(i18n::tr("Auto-Detect")).clicked() {
                 let sm = get_sourcemod(Some(&self.profile_dialog_sourcemod)).unwrap_or(Sourcemods::Default);
                 if let Ok(p) = crate::core::sourcemod::auto_detect_sourcemod(sm) {
                     self.profile_dialog_path = p.to_string_lossy().to_string();
                 }
             }
             ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
+                if ui.button(i18n::tr("Cancel")).clicked() {
                     self.show_profile_dialog = false;
                 }
-                if ui.button("Save").clicked() {
+                if ui.button(i18n::tr("Save")).clicked() {
                     self.save_profile_dialog();
                 }
             });
@@ -2811,7 +2910,7 @@ impl App {
     fn save_profile_dialog(&mut self) {
         let name = self.profile_dialog_name.trim().to_string();
         if name.is_empty() {
-            self.message_popup = Some(("Validation Error".to_string(), "Please enter a profile name.".to_string()));
+            self.message_popup = Some((i18n::tr("Validation Error").to_string(), i18n::tr("Please enter a profile name.").to_string()));
             return;
         }
         let game_path = PathBuf::from(&self.profile_dialog_path);
@@ -2861,38 +2960,38 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new(format!("Edit {}", self.modjson_addon.clone().unwrap_or_default())).open(&mut open).collapsible(false).show(ctx, |ui| {
+        egui::Window::new(i18n::trf("Edit {name}", &[("name", self.modjson_addon.clone().unwrap_or_default())])).open(&mut open).collapsible(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Addon Name:");
+                ui.label(i18n::tr("Addon Name:"));
                 ui.add(egui::TextEdit::singleline(&mut self.modjson_name).desired_width(350.0));
             });
             ui.horizontal(|ui| {
-                ui.label("Type:");
-                egui::ComboBox::from_id_salt("modjson_type").selected_text(&self.modjson_type).show_ui(ui, |ui| {
+                ui.label(i18n::tr("Type:"));
+                egui::ComboBox::from_id_salt("modjson_type").selected_text(i18n::tr(&self.modjson_type)).show_ui(ui, |ui| {
                     for t in ["Skin", "Model", "Texture", "Misc", "Animation", "Experimental", "HUD", "Sound"] {
-                        ui.selectable_value(&mut self.modjson_type, t.to_string(), t);
+                        ui.selectable_value(&mut self.modjson_type, t.to_string(), i18n::tr(t));
                     }
                 });
             });
             ui.horizontal(|ui| {
-                ui.label("Color (optional):");
-                ui.add(egui::TextEdit::singleline(&mut self.modjson_color).hint_text("#RRGGBB").desired_width(120.0));
+                ui.label(i18n::tr("Color (optional):"));
+                ui.add(egui::TextEdit::singleline(&mut self.modjson_color).hint_text(i18n::tr("#RRGGBB")).desired_width(120.0));
             });
             ui.horizontal(|ui| {
-                ui.label("Version:");
+                ui.label(i18n::tr("Version:"));
                 ui.add(egui::TextEdit::singleline(&mut self.modjson_version));
             });
-            ui.label("Description:");
+            ui.label(i18n::tr("Description:"));
             ui.add(egui::TextEdit::multiline(&mut self.modjson_description).desired_rows(3));
             ui.horizontal(|ui| {
-                ui.label("GameBanana Link:");
-                ui.add(egui::TextEdit::singleline(&mut self.modjson_gamebanana).hint_text("https://gamebanana.com/mods/...").desired_width(300.0));
+                ui.label(i18n::tr("GameBanana Link:"));
+                ui.add(egui::TextEdit::singleline(&mut self.modjson_gamebanana).hint_text(i18n::tr("https://gamebanana.com/mods/...")).desired_width(300.0));
             });
             ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
+                if ui.button(i18n::tr("Cancel")).clicked() {
                     self.show_modjson_editor = false;
                 }
-                if ui.button("Save").clicked() {
+                if ui.button(i18n::tr("Save")).clicked() {
                     self.save_modjson();
                 }
             });
@@ -2933,17 +3032,17 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new(format!("Export {}", self.export_addon.clone().unwrap_or_default())).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.label("VPK filename:");
+        egui::Window::new(i18n::trf("Export {name}", &[("name", self.export_addon.clone().unwrap_or_default())])).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.label(i18n::tr("VPK filename:"));
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.export_name).desired_width(300.0));
-                ui.label(".vpk");
+                ui.label(i18n::tr(".vpk"));
             });
             ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
+                if ui.button(i18n::tr("Cancel")).clicked() {
                     self.show_export_dialog = false;
                 }
-                if ui.button("Export").clicked() {
+                if ui.button(i18n::tr("Export")).clicked() {
                     self.do_export_vpk();
                 }
             });
@@ -2970,21 +3069,21 @@ impl App {
             let _ = open::that(&exports_dir);
             self.show_export_dialog = false;
         } else {
-            self.message_popup = Some(("Export Failed".to_string(), "Failed to create VPK file.".to_string()));
+            self.message_popup = Some((i18n::tr("Export Failed").to_string(), i18n::tr("Failed to create VPK file.").to_string()));
         }
     }
 
     fn confirm_modal(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.confirm.clone() else { return };
         let mut action = None;
-        egui::Window::new(&dialog.title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.label(&dialog.message);
+        egui::Window::new(i18n::tr(&dialog.title)).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(i18n::tr(&dialog.message));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Yes").clicked() {
+                if ui.button(i18n::tr("Yes")).clicked() {
                     action = Some(true);
                 }
-                if ui.button("No").clicked() {
+                if ui.button(i18n::tr("No")).clicked() {
                     action = Some(false);
                 }
             });
@@ -3067,11 +3166,11 @@ impl App {
         if !self.processing {
             return;
         }
-        egui::Window::new(&self.progress_title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).default_size([300.0, 100.0]).show(ctx, |ui| {
+        egui::Window::new(i18n::tr(&self.progress_title)).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).default_size([300.0, 100.0]).show(ctx, |ui| {
             let mut p = self.progress;
             ui.add(egui::ProgressBar::new((p.clamp(0, 100) as f32) / 100.0).text(format!("{p}%")));
-            ui.label(&self.progress_message);
-            if ui.button("Cancel").clicked() {
+            ui.label(i18n::tr(&self.progress_message));
+            if ui.button(i18n::tr("Cancel")).clicked() {
                 self.cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             p = self.progress;
@@ -3082,10 +3181,10 @@ impl App {
     fn message_modal(&mut self, ctx: &egui::Context) {
         let Some((title, message)) = self.message_popup.clone() else { return };
         let mut action = None;
-        egui::Window::new(&title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.label(&message);
+        egui::Window::new(i18n::tr(&title)).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(i18n::tr(&message));
             ui.add_space(8.0);
-            if ui.button("OK").clicked() {
+            if ui.button(i18n::tr("OK")).clicked() {
                 action = Some(true);
             }
         });
@@ -3100,19 +3199,20 @@ impl App {
         }
         let mut action = None;
         let update = self.update_info[0].clone();
-        egui::Window::new(format!("Update Available: {}", update.release.tag_name)).collapsible(false).resizable(false).default_size([500.0, 400.0]).show(ctx, |ui| {
-            ui.strong("Release Notes:");
+        let update_title = i18n::trf("Update Available: {name}", &[("name", update.release.tag_name.clone())]);
+        egui::Window::new(update_title).collapsible(false).resizable(false).default_size([500.0, 400.0]).show(ctx, |ui| {
+            ui.strong(i18n::tr("Release Notes:"));
             egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-                ui.label(update.release.body.clone().unwrap_or_else(|| "No release notes available".to_string()));
+                ui.label(update.release.body.clone().unwrap_or_else(|| i18n::tr("No release notes available").to_string()));
             });
             ui.horizontal(|ui| {
-                if ui.button("Skip This Version").clicked() {
+                if ui.button(i18n::tr("Skip This Version")).clicked() {
                     action = Some(0);
                 }
-                if ui.button("Remind Me Later").clicked() {
+                if ui.button(i18n::tr("Remind Me Later")).clicked() {
                     action = Some(1);
                 }
-                if ui.button("Update Now").clicked() {
+                if ui.button(i18n::tr("Update Now")).clicked() {
                     action = Some(2);
                 }
             });
@@ -3131,7 +3231,7 @@ impl App {
                     std::thread::spawn(move || {
                         crate::core::auto_updater::perform_updates(&config, &updates);
                     });
-                    self.message_popup = Some(("Update".to_string(), "Update started; please restart the application.".to_string()));
+                    self.message_popup = Some((i18n::tr("Update").to_string(), i18n::tr("Update started; please restart the application.").to_string()));
                 }
                 _ => {}
             }

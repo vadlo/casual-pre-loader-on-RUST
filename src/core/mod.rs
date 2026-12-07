@@ -57,4 +57,5 @@ pub mod compvm;
 pub mod compvm_data;
 
 pub mod lasertrail;
+pub mod i18n;
 
