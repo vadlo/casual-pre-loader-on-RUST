@@ -995,6 +995,59 @@ fn draw_laser_beam(ui: &mut egui::Ui, rgb: [u8; 3], core: f32, halo: f32) {
     );
 }
 
+#[cfg(test)]
+mod laser_trail_tests {
+    use super::*;
+
+    #[test]
+    fn reload_after_apply_shows_saved_values_and_neutral_pending_adjustments() {
+        let base = std::env::temp_dir().join(format!("laser-gui-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let addons_dir = base.join("addons");
+        std::fs::create_dir_all(&addons_dir).unwrap();
+
+        let mut app = App::new(Config::new(true, false, false, false));
+        app.config.addons_dir = addons_dir.clone();
+
+        let edit = lasertrail::Edit {
+            scale: 0.5,
+            lifetime_max: 3.0,
+            rate: 48.0,
+            alpha_scale: 0.5,
+            color: [12, 34, 56],
+            change_scale: true,
+            change_lifetime: true,
+            change_rate: true,
+            change_alpha: true,
+            change_color: true,
+        };
+        lasertrail::apply_edits(&addons_dir, &edit).unwrap();
+
+        app.reload_laser_state();
+
+        let state = app.laser_state.as_ref().unwrap();
+        let pcf_state = lasertrail::load_state_from_addon(&addons_dir).unwrap();
+        assert!((app.laser_lifetime - pcf_state.lifetime_max).abs() < 1e-4);
+        assert!((app.laser_lifetime - 3.0).abs() < 1e-4);
+        assert!((app.laser_rate - pcf_state.rate).abs() < 1e-4);
+        assert!((app.laser_rate - 48.0).abs() < 1e-4);
+        assert_eq!(app.laser_color, pcf_state.base_color);
+        assert_eq!(app.laser_color, [12, 34, 56]);
+        assert!((state.core_radius - pcf_state.core_radius).abs() < 1e-4);
+        assert!((state.core_radius - 0.45).abs() < 1e-3);
+        assert!((state.widest_radius - 2.4).abs() < 1e-3);
+        assert!((state.core_alpha - 0.5).abs() < 1e-3);
+        assert!((state.halo_alpha - 0.045).abs() < 1e-3);
+        assert!((state.lifetime_min - 2.5).abs() < 1e-3);
+        assert!((state.lifetime_max - 3.0).abs() < 1e-3);
+        assert!((app.laser_scale - 1.0).abs() < 1e-4);
+        assert!((app.laser_alpha - 1.0).abs() < 1e-4);
+        assert!(app.laser_edit().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
 pub fn run(config: Config) -> Result<(), String> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/cueki_icon_old.png")).ok();
     let mut viewport = egui::ViewportBuilder::default()
@@ -2065,6 +2118,87 @@ impl App {
             return;
         };
 
+        // The top controls for scale/brightness are *relative adjustments*: after
+        // a successful Apply they return to neutral. Keep the actual persisted
+        // values in PCF visible separately so "reset to 1.0" is not mistaken for
+        // "reset the trail itself". Length, density and colour are absolute.
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            ui.vertical(|ui| {
+                ui.set_max_width(760.0);
+                ui.group(|ui| {
+                    ui.strong("Currently applied in PCF");
+                    ui.add_space(4.0);
+                    egui::Grid::new("laser_current_settings")
+                        .num_columns(2)
+                        .spacing([24.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("Thickness");
+                            ui.label(format!(
+                                "core {:.3}; widest halo {:.3}",
+                                state.core_radius, state.widest_radius
+                            ));
+                            ui.end_row();
+
+                            ui.label("Trail length");
+                            ui.label(format!(
+                                "{:.3}–{:.3} s; tail ≈ {:.0} units",
+                                state.lifetime_min,
+                                state.lifetime_max,
+                                state.lifetime_max * lasertrail::ROCKET_SPEED
+                            ));
+                            ui.end_row();
+
+                            ui.label("Brightness");
+                            ui.label(format!(
+                                "core {:.3}; halo {:.3}",
+                                state.core_alpha, state.halo_alpha
+                            ));
+                            ui.end_row();
+
+                            ui.label("Density");
+                            ui.label(format!("{:.3} particles/s", state.rate));
+                            ui.end_row();
+
+                            ui.label("Colour");
+                            ui.horizontal(|ui| {
+                                let color = egui::Color32::from_rgb(
+                                    state.base_color[0],
+                                    state.base_color[1],
+                                    state.base_color[2],
+                                );
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(18.0, 18.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(rect, 3.0, color);
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    3.0,
+                                    egui::Stroke::new(1.0, FG_MUTED),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.label(format!(
+                                    "#{:02X}{:02X}{:02X}",
+                                    state.base_color[0], state.base_color[1], state.base_color[2]
+                                ));
+                            });
+                            ui.end_row();
+                        });
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Sliders for thickness/brightness are pending relative changes; after Apply they reset to ×1.00. \
+                             Length, density, colour and all values above reflect the currently saved PCF.",
+                        )
+                        .size(FONT_SIZE_SMALL)
+                        .color(FG_MUTED),
+                    );
+                });
+            });
+        });
+        ui.add_space(10.0);
+
         egui::ScrollArea::vertical()
             .id_salt("laser_scroll")
             .show(ui, |ui| {
@@ -2075,7 +2209,7 @@ impl App {
 
                         // ---- thickness ----
                         ui.add_space(6.0);
-                        ui.heading("Beam thickness");
+                        ui.heading("Beam thickness adjustment");
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::Slider::new(&mut self.laser_scale, 0.25..=2.0)
@@ -2138,7 +2272,7 @@ impl App {
 
                         // ---- brightness ----
                         ui.add_space(10.0);
-                        ui.heading("Brightness / glow");
+                        ui.heading("Brightness / glow adjustment");
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::Slider::new(&mut self.laser_alpha, 0.2..=1.5)
