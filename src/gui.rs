@@ -1147,6 +1147,56 @@ mod laser_trail_tests {
     }
 }
 
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    fn many_addons_app() -> App {
+        let mut app = App::new(Config::new(true, false, false, false));
+        let mut groups: BTreeMap<String, Vec<AddonInfo>> = BTreeMap::new();
+        let mut list = Vec::new();
+        for i in 0..60 {
+            let name = format!("test addon {i}");
+            list.push(AddonInfo {
+                addon_name: name.clone(),
+                type_: "Misc".to_string(),
+                file_path: format!("test_addon_{i}"),
+                ..Default::default()
+            });
+            app.load_order.push(name);
+        }
+        groups.insert("Misc".to_string(), list);
+        app.addon_groups = groups;
+        app.selected_addon = Some("test addon 0".to_string());
+        app.details_collapsed = false;
+        app
+    }
+
+    #[test]
+    fn addons_page_with_many_mods_stays_inside_the_window() {
+        let mut app = many_addons_app();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 700.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut overflow = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            app.addons_page(ui);
+            let used = ui.min_rect();
+            let available = ui.max_rect();
+            if used.bottom() > available.bottom() + 1.0 {
+                overflow = Some((used, available));
+            }
+        });
+        // A headless test has no renderer to consume the font texture upload.
+        output.textures_delta.clear();
+        assert!(overflow.is_none(), "addons page overflowed the window: {overflow:?}");
+    }
+
+}
+
 fn install_localized_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     for path in [
@@ -1426,9 +1476,12 @@ impl App {
         ui.add_space(8.0);
 
         // conflict matrix
-        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            self.conflict_matrix_ui(ui);
-        });
+        egui::ScrollArea::both()
+            .id_salt("particles_matrix_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.conflict_matrix_ui(ui);
+            });
     }
 
     fn toggle_particle_mode(&mut self) {
@@ -1621,135 +1674,171 @@ impl App {
         });
         ui.add_space(8.0);
 
+        // Bound both scroll areas explicitly. Previously the left list's
+        // `auto_shrink(false)` scroll area consumed the full column height, so
+        // the details panel was pushed below the window (and the scrollbar was
+        // clipped) as soon as enough addons existed.
+        let available_height = ui.available_height();
+        let details_height = (available_height * 0.35).clamp(140.0, 320.0);
+        let list_height = (available_height - details_height - 8.0).max(160.0);
+
         ui.columns(2, |cols| {
-            // ---- left column ----
-            let ui = &mut cols[0];
-            egui::Frame::group(ui.style()).fill(CODE_BG).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong(i18n::tr("Available Addons"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(i18n::tr("Open Folder")).clicked() {
-                            self.open_addons_folder();
-                        }
-                        if ui.button(i18n::tr("\u{21BB}")).clicked() {
-                            self.load_addons();
-                        }
-                        ui.add(egui::TextEdit::singleline(&mut self.addon_search).hint_text(i18n::tr("Search...")).desired_width(150.0));
+            // ---- left column: available addons ----
+            let left_width = cols[0].available_width();
+            cols[0].allocate_ui_with_layout(
+                egui::vec2(left_width, list_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::Frame::group(ui.style()).fill(CODE_BG).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(i18n::tr("Available Addons"));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button(i18n::tr("Open Folder")).clicked() {
+                                    self.open_addons_folder();
+                                }
+                                if ui.button(i18n::tr("\u{21BB}")).clicked() {
+                                    self.load_addons();
+                                }
+                                ui.add(egui::TextEdit::singleline(&mut self.addon_search).hint_text(i18n::tr("Search...")).desired_width(150.0));
+                            });
+                        });
+                        egui::ScrollArea::vertical()
+                            .id_salt("addons_available_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let groups = self.addon_groups.clone();
+                                let search = self.addon_search.to_lowercase();
+                                for (addon_type, list) in &groups {
+                                    // "unknown" is rendered once below under its own header.
+                                    // Rendering it here as well (without a header) made every
+                                    // untyped addon appear twice and visually fall under the
+                                    // previous group header (e.g. under "Hud").
+                                    if addon_type == "unknown" || list.is_empty() {
+                                        continue;
+                                    }
+                                    let has_match = search.is_empty() || list.iter().any(|i| i.addon_name.to_lowercase().contains(&search));
+                                    if !has_match {
+                                        continue;
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.label(egui::RichText::new(format!("\u{2500}\u{2500}\u{2500}\u{2500} {} \u{2500}\u{2500}\u{2500}\u{2500}", i18n::tr(&title_case(addon_type)))).color(FG_MUTED).small());
+                                    for info in list {
+                                        if !search.is_empty() && !info.addon_name.to_lowercase().contains(&search) {
+                                            continue;
+                                        }
+                                        self.addon_row(ui, info);
+                                    }
+                                }
+                                if groups
+                                    .get("unknown")
+                                    .map(|l| !l.is_empty() && (search.is_empty() || l.iter().any(|i| i.addon_name.to_lowercase().contains(&search))))
+                                    .unwrap_or(false)
+                                {
+                                    ui.add_space(4.0);
+                                    ui.label(egui::RichText::new(format!("\u{2500}\u{2500}\u{2500}\u{2500} {} \u{2500}\u{2500}\u{2500}\u{2500}", i18n::tr("Unknown Addons"))).color(FG_MUTED).small());
+                                    for info in &groups["unknown"] {
+                                        if !search.is_empty() && !info.addon_name.to_lowercase().contains(&search) {
+                                            continue;
+                                        }
+                                        self.addon_row(ui, info);
+                                    }
+                                }
+                            });
                     });
-                });
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    let groups = self.addon_groups.clone();
-                    let search = self.addon_search.to_lowercase();
-                    for (addon_type, list) in &groups {
-                        // "unknown" is rendered once below under its own header.
-                        // Rendering it here as well (without a header) made every
-                        // untyped addon appear twice and visually fall under the
-                        // previous group header (e.g. under "Hud").
-                        if addon_type == "unknown" || list.is_empty() {
-                            continue;
-                        }
-                        let has_match = search.is_empty() || list.iter().any(|i| i.addon_name.to_lowercase().contains(&search));
-                        if !has_match {
-                            continue;
-                        }
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new(format!("\u{2500}\u{2500}\u{2500}\u{2500} {} \u{2500}\u{2500}\u{2500}\u{2500}", i18n::tr(&title_case(addon_type)))).color(FG_MUTED).small());
-                        for info in list {
-                            if !search.is_empty() && !info.addon_name.to_lowercase().contains(&search) {
-                                continue;
-                            }
-                            self.addon_row(ui, info);
-                        }
-                    }
-                    if groups
-                        .get("unknown")
-                        .map(|l| !l.is_empty() && (search.is_empty() || l.iter().any(|i| i.addon_name.to_lowercase().contains(&search))))
-                        .unwrap_or(false)
-                    {
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new(format!("\u{2500}\u{2500}\u{2500}\u{2500} {} \u{2500}\u{2500}\u{2500}\u{2500}", i18n::tr("Unknown Addons"))).color(FG_MUTED).small());
-                        for info in &groups["unknown"] {
-                            if !search.is_empty() && !info.addon_name.to_lowercase().contains(&search) {
-                                continue;
-                            }
-                            self.addon_row(ui, info);
-                        }
-                    }
-                });
-            });
+                },
+            );
 
             // addon details
-            ui.add_space(4.0);
-            egui::Frame::group(ui.style()).fill(CODE_BG).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong(i18n::tr("Addon Details"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(if self.details_collapsed { "\u{25A1}" } else { "\u{2212}" }).clicked() {
-                            self.details_collapsed = !self.details_collapsed;
-                            self.settings.details_collapsed = self.details_collapsed;
-                            self.save_settings();
+            cols[0].add_space(4.0);
+            let remaining_height = (available_height - list_height - 4.0).max(120.0);
+            cols[0].allocate_ui_with_layout(
+                egui::vec2(left_width, remaining_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::Frame::group(ui.style()).fill(CODE_BG).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(i18n::tr("Addon Details"));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button(if self.details_collapsed { "\u{25A1}" } else { "\u{2212}" }).clicked() {
+                                    self.details_collapsed = !self.details_collapsed;
+                                    self.settings.details_collapsed = self.details_collapsed;
+                                    self.save_settings();
+                                }
+                            });
+                        });
+                        if !self.details_collapsed {
+                            egui::ScrollArea::vertical()
+                                .id_salt("addon_details_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| self.addon_details_ui(ui));
                         }
                     });
-                });
-                if !self.details_collapsed {
-                    self.addon_details_ui(ui);
-                }
-            });
+                },
+            );
 
             // ---- right column: load order ----
-            let ui = &mut cols[1];
-            egui::Frame::group(ui.style()).fill(CODE_BG).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong(i18n::tr("Load Order (Drag to Reorder)"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(i18n::tr("Deselect All")).clicked() {
-                            self.confirm = Some(ConfirmDialog {
-                                title: i18n::tr("Deselect All").to_string(),
-                                message: i18n::tr("Remove all mods from the load order?").to_string(),
-                                action: ConfirmAction::DeselectAllAddons,
-                            });
-                        }
-                    });
-                });
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    let total = self.load_order.len();
-                    let order_snapshot = self.load_order.clone();
-                    let mut move_op: Option<(usize, usize)> = None;
-                    let mut remove_op: Option<String> = None;
-                    let overwrites = detect_addon_overwrites(&order_snapshot, &self.addon_contents, Some(&self.addon_name_mapping));
-                    let mut has_conflicts = false;
-                    for (pos, name) in order_snapshot.iter().enumerate() {
-                        let priority_number = total - pos;
-                        let has_conflict = overwrites.contains_key(name);
-                        has_conflicts = has_conflicts || has_conflict;
-                        let text = format!("[#{priority_number}] {name}{}", if has_conflict { " \u{26A0}" } else { "" });
-                        let resp = ui.selectable_label(false, egui::RichText::new(text).color(if has_conflict { WARNING } else { FG_DEFAULT }));
-                        if resp.double_clicked() {
-                            remove_op = Some(name.clone());
-                        }
-                        // simple reorder with buttons
+            let right_width = cols[1].available_width();
+            cols[1].allocate_ui_with_layout(
+                egui::vec2(right_width, available_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::Frame::group(ui.style()).fill(CODE_BG).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            if ui.small_button(i18n::tr("\u{25B2}")).clicked() && pos > 0 {
-                                move_op = Some((pos, pos - 1));
-                            }
-                            if ui.small_button(i18n::tr("\u{25BC}")).clicked() && pos + 1 < total {
-                                move_op = Some((pos, pos + 1));
-                            }
+                            ui.strong(i18n::tr("Load Order (Drag to Reorder)"));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button(i18n::tr("Deselect All")).clicked() {
+                                    self.confirm = Some(ConfirmDialog {
+                                        title: i18n::tr("Deselect All").to_string(),
+                                        message: i18n::tr("Remove all mods from the load order?").to_string(),
+                                        action: ConfirmAction::DeselectAllAddons,
+                                    });
+                                }
+                            });
                         });
-                    }
-                    if let Some((from, to)) = move_op {
-                        let item = self.load_order.remove(from);
-                        self.load_order.insert(to, item);
-                        self.set_addon_selections_from_load_order();
-                    }
-                    if let Some(name) = remove_op {
-                        self.toggle_addon_checked(&name, false);
-                    }
-                    if has_conflicts {
-                        ui.label(egui::RichText::new(i18n::tr("Conflicts detected, hover over ⚠ for details")).color(WARNING));
-                    }
-                });
-            });
+                        egui::ScrollArea::vertical()
+                            .id_salt("addons_load_order_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let total = self.load_order.len();
+                                let order_snapshot = self.load_order.clone();
+                                let mut move_op: Option<(usize, usize)> = None;
+                                let mut remove_op: Option<String> = None;
+                                let overwrites = detect_addon_overwrites(&order_snapshot, &self.addon_contents, Some(&self.addon_name_mapping));
+                                let mut has_conflicts = false;
+                                for (pos, name) in order_snapshot.iter().enumerate() {
+                                    let priority_number = total - pos;
+                                    let has_conflict = overwrites.contains_key(name);
+                                    has_conflicts = has_conflicts || has_conflict;
+                                    let text = format!("[#{priority_number}] {name}{}", if has_conflict { " \u{26A0}" } else { "" });
+                                    let resp = ui.selectable_label(false, egui::RichText::new(text).color(if has_conflict { WARNING } else { FG_DEFAULT }));
+                                    if resp.double_clicked() {
+                                        remove_op = Some(name.clone());
+                                    }
+                                    // simple reorder with buttons
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button(i18n::tr("\u{25B2}")).clicked() && pos > 0 {
+                                            move_op = Some((pos, pos - 1));
+                                        }
+                                        if ui.small_button(i18n::tr("\u{25BC}")).clicked() && pos + 1 < total {
+                                            move_op = Some((pos, pos + 1));
+                                        }
+                                    });
+                                }
+                                if let Some((from, to)) = move_op {
+                                    let item = self.load_order.remove(from);
+                                    self.load_order.insert(to, item);
+                                    self.set_addon_selections_from_load_order();
+                                }
+                                if let Some(name) = remove_op {
+                                    self.toggle_addon_checked(&name, false);
+                                }
+                                if has_conflicts {
+                                    ui.label(egui::RichText::new(i18n::tr("Conflicts detected, hover over ⚠ for details")).color(WARNING));
+                                }
+                            });
+                    });
+                },
+            );
         });
     }
 
@@ -2650,7 +2739,10 @@ impl App {
             ui.add_space(20.0);
             ui.heading(egui::RichText::new(i18n::tr("Settings")).size(FONT_SIZE_HEADER).strong().color(FG_DEFAULT));
         });
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("settings_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
             ui.add_space(8.0);
             // profile group
             egui::CollapsingHeader::new(i18n::tr("Profile Settings")).default_open(true).show(ui, |ui| {
@@ -3244,7 +3336,10 @@ impl App {
         let update_title = i18n::trf("Update Available: {name}", &[("name", update.release.tag_name.clone())]);
         egui::Window::new(update_title).collapsible(false).resizable(false).default_size([500.0, 400.0]).show(ctx, |ui| {
             ui.strong(i18n::tr("Release Notes:"));
-            egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("update_notes_scroll")
+                .max_height(150.0)
+                .show(ui, |ui| {
                 ui.label(update.release.body.clone().unwrap_or_else(|| i18n::tr("No release notes available").to_string()));
             });
             ui.horizontal(|ui| {
