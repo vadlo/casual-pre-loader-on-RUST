@@ -5,6 +5,22 @@ A faithful Rust reimplementation of [cueki/casual-pre-loader](https://github.com
 
 *Load custom TF2 particles, models, materials, and more on Valve casual servers.*
 
+## Rocket impact prediction (experimental)
+
+Показывает точку попадания ракеты до того, как она туда долетит: частица трассирует путь снаряда через `Collision via traces` и рисует предпросмотр взрыва в месте столкновения. Маркер ракеты и предпросмотр включаются независимо, а размер и цвет шара взрыва настраиваются на вкладке **Laser Trail**.
+
+![Prediction example 1](docs/screenshots/06-prediction-example-1.png)
+
+![Prediction example 2](docs/screenshots/07-prediction-example-2.png)
+
+![Prediction example 3](docs/screenshots/08-prediction-example-3.png)
+
+**Experimental / экспериментальная версия прелоудера:** панель настройки предсказания (размер `0.25×`, цвет `#7346AF`).
+
+![Experimental prediction settings](docs/screenshots/09-prediction-settings-experimental.png)
+
+> Prediction is experimental: the preview depends on map geometry and graphics settings.
+
 ## Build
 
 ```sh
@@ -128,22 +144,6 @@ derived from [CompVMInstaller](https://github.com/Yttrium-tYcLief/CompVMInstalle
 ### Settings + Russian / English
 
 ![Вкладка Settings](docs/screenshots/05-settings.png)
-
-### Rocket impact prediction (experimental)
-
-Маркер ракеты и предпросмотр взрыва включаются независимо. Размер и цвет шара взрыва настраиваются на вкладке **Laser Trail**:
-
-![Prediction example 1](docs/screenshots/06-prediction-example-1.png)
-
-![Prediction example 2](docs/screenshots/07-prediction-example-2.png)
-
-![Prediction example 3](docs/screenshots/08-prediction-example-3.png)
-
-**Experimental / экспериментальная версия прелоудера:** панель настройки предсказания (размер `0.25×`, цвет `#7346AF`).
-
-![Experimental prediction settings](docs/screenshots/09-prediction-settings-experimental.png)
-
-> Rocket impact prediction is experimental: it relies on `Collision via traces` inside `rockettrail.pcf`, so results can differ between maps and graphics settings.
 
 ---
 
