@@ -129,6 +129,22 @@ derived from [CompVMInstaller](https://github.com/Yttrium-tYcLief/CompVMInstalle
 
 ![Вкладка Settings](docs/screenshots/05-settings.png)
 
+### Rocket impact prediction (experimental)
+
+Маркер ракеты и предпросмотр взрыва включаются независимо. Размер и цвет шара взрыва настраиваются на вкладке **Laser Trail**:
+
+![Prediction example 1](docs/screenshots/06-prediction-example-1.png)
+
+![Prediction example 2](docs/screenshots/07-prediction-example-2.png)
+
+![Prediction example 3](docs/screenshots/08-prediction-example-3.png)
+
+**Experimental / экспериментальная версия прелоудера:** панель настройки предсказания (размер `0.25×`, цвет `#7346AF`).
+
+![Experimental prediction settings](docs/screenshots/09-prediction-settings-experimental.png)
+
+> Rocket impact prediction is experimental: it relies on `Collision via traces` inside `rockettrail.pcf`, so results can differ between maps and graphics settings.
+
 ---
 
 # Гайд по использованию приложения
@@ -162,6 +178,7 @@ Generated **`lasertrail`** addon, встроенные assets официальн
 - **Density** — emission rate; automatic `max_particles`.
 - **Colour** + presets; `Color Random`; lighter core / shaded halo.
 - **Currently applied in PCF**, **Preview**, **Layers**.
+- **Rocket impact prediction (experimental)**: separate toggles for the traced explosion preview and the spinning rocket marker; explosion ball size and colour.
 - Five `laser_*`: `laser_core_purple`, `laser_halo1_purple`, `laser_halo2_purple`, `laser_halo3_purple`, `laser_halo4_purple`.
 - **Apply** writes both `rockettrail.pcf`, `rockettrail_dx80.pcf`.
 - `halloween.pcf`; airstrike / halloween references to `laser_*`.
