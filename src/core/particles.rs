@@ -40,7 +40,11 @@ pub fn calculate_particle_availability(
     if simple_mode {
         if let Some(group_particles) = PARTICLE_GROUP_MAPPING.iter().find(|(n, _)| *n == column_name).map(|(_, p)| *p) {
             let should_enable = group_particles.iter().any(|p| mod_particles.contains(&p.replace(".pcf", "")));
-            let should_check = should_enable && group_particles.iter().any(|p| saved_selections.get(&p.replace(".pcf", "")).map(|m| m == mod_name).unwrap_or(false));
+            // In simple mode the selection map is keyed by the group name
+            // (`on_matrix_checkbox` stores it that way and the install step
+            // expands groups later). Looking up individual particle names here
+            // made every group checkbox appear unchecked after a click.
+            let should_check = should_enable && saved_selections.get(column_name).map(|m| m == mod_name).unwrap_or(false);
             return (should_enable, should_check);
         }
     }
@@ -70,4 +74,60 @@ pub fn delete_particle_mods(config: &Config, mod_names: &[String]) -> (bool, Str
 pub fn prune_selections(selections: &BTreeMap<String, String>, mod_names: &[String]) -> BTreeMap<String, String> {
     let removed: std::collections::HashSet<&String> = mod_names.iter().collect();
     selections.iter().filter(|(_, mod_name)| !removed.contains(mod_name)).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn first_group() -> (&'static str, &'static [&'static str]) {
+        let (name, particles) = PARTICLE_GROUP_MAPPING
+            .iter()
+            .find(|(_, particles)| !particles.is_empty())
+            .expect("at least one particle group");
+        (*name, *particles)
+    }
+
+    #[test]
+    fn simple_mode_group_checkbox_reflects_the_saved_group_selection() {
+        let (group, particles) = first_group();
+        let particle = particles[0].replace(".pcf", "");
+        let mod_particles: HashSet<String> = [particle].into_iter().collect();
+        let saved: BTreeMap<String, String> =
+            [(group.to_string(), "my mod".to_string())].into_iter().collect();
+
+        let (enabled, checked) =
+            calculate_particle_availability("my mod", group, true, &mod_particles, &saved);
+        assert!(enabled, "group should be enabled for a mod that ships one of its particles");
+        assert!(checked, "group selection must render as checked");
+
+        let (_, other_checked) =
+            calculate_particle_availability("other mod", group, true, &mod_particles, &saved);
+        assert!(!other_checked, "only the selected mod may be checked");
+    }
+
+    #[test]
+    fn simple_mode_group_is_disabled_when_the_mod_has_no_particles_from_it() {
+        let (group, _) = first_group();
+        let empty: HashSet<String> = HashSet::new();
+        let saved: BTreeMap<String, String> =
+            [(group.to_string(), "my mod".to_string())].into_iter().collect();
+        let (enabled, checked) =
+            calculate_particle_availability("my mod", group, true, &empty, &saved);
+        assert!(!enabled);
+        assert!(!checked);
+    }
+
+    #[test]
+    fn advanced_mode_still_keys_selections_by_particle_name() {
+        let particle = "some_particle";
+        let mod_particles: HashSet<String> = [particle.to_string()].into_iter().collect();
+        let saved: BTreeMap<String, String> =
+            [(particle.to_string(), "my mod".to_string())].into_iter().collect();
+        let (enabled, checked) =
+            calculate_particle_availability("my mod", particle, false, &mod_particles, &saved);
+        assert!(enabled);
+        assert!(checked);
+    }
 }
