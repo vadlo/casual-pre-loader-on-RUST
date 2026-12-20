@@ -195,6 +195,8 @@ pub struct App {
     laser_rate: f32,
     laser_alpha: f32,
     laser_color: [u8; 3],
+    laser_prediction: bool,
+    laser_prediction_applied: bool,
     laser_auto_install: bool,
     laser_status: String,
 }
@@ -245,6 +247,7 @@ impl App {
         } else {
             i18n::tr("Bundled laser trail loaded. Move a slider, then Apply.").to_string()
         };
+        let laser_prediction = lasertrail::prediction_enabled(&config.addons_dir);
         let mod_urls = load_mod_urls(&config);
 
         App {
@@ -323,6 +326,8 @@ impl App {
             laser_color,
             laser_state,
             laser_error,
+            laser_prediction,
+            laser_prediction_applied: laser_prediction,
             laser_auto_install: true,
             laser_status,
         }
@@ -670,6 +675,8 @@ impl App {
                 };
                 self.laser_state = Some(state);
                 self.laser_error = None;
+                self.laser_prediction = lasertrail::prediction_enabled(&self.config.addons_dir);
+                self.laser_prediction_applied = self.laser_prediction;
             }
             Ok(_) => {
                 self.laser_state = None;
@@ -731,7 +738,8 @@ impl App {
             self.laser_status = i18n::tr("Laser trail files are not loaded.").to_string();
             return;
         };
-        if edit.is_empty() {
+        let prediction = self.laser_prediction;
+        if edit.is_empty() && prediction == self.laser_prediction_applied {
             self.laser_status = i18n::tr("No changes — move a slider first.").to_string();
             return;
         }
@@ -744,7 +752,7 @@ impl App {
         self.progress_message = i18n::tr("Writing particle files...").to_string();
         std::thread::spawn(move || {
             let _ = tx.send(Message::Progress(40, i18n::tr("Writing particle files...").to_string()));
-            let result = lasertrail::apply_edits(&config.addons_dir, &edit)
+            let result = lasertrail::apply_edits_with_prediction(&config.addons_dir, &edit, Some(prediction))
                 .map(|report| LaserOutcome::Applied(report.layers));
             let _ = tx.send(Message::LaserDone(result));
         });
@@ -2664,6 +2672,28 @@ impl App {
                             }
                         });
 
+                        // ---- rocket impact prediction ----
+                        ui.add_space(10.0);
+                        ui.heading(i18n::tr("Rocket impact prediction"));
+                        ui.horizontal(|ui| {
+                            let mut prediction = self.laser_prediction;
+                            if ui
+                                .checkbox(
+                                    &mut prediction,
+                                    i18n::tr("Show predicted impact point and explosion preview"),
+                                )
+                                .changed()
+                            {
+                                self.laser_prediction = prediction;
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(i18n::tr(
+                                "Adds a marker at the rocket and a traced preview of the explosion at the impact point. Press Apply to rebuild the particle files.",
+                            ))
+                            .color(FG_MUTED),
+                        );
+
                         // ---- preview ----
                         ui.add_space(10.0);
                         ui.heading(i18n::tr("Preview"));
@@ -2715,6 +2745,7 @@ impl App {
                                 self.laser_lifetime = state.lifetime_max;
                                 self.laser_rate = state.rate;
                                 self.laser_color = state.base_color;
+                                self.laser_prediction = self.laser_prediction_applied;
                                 self.laser_status =
                                     i18n::tr("Sliders reset to the current file values.").to_string();
                             }

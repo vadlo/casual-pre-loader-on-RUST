@@ -18,10 +18,22 @@
 
 use std::path::{Path, PathBuf};
 
-use super::pcf::{AttrValue, PcfFile};
+use super::pcf::{extract_elements, merge_pcf_files, AttrValue, PcfFile};
 
 pub const EMBEDDED: include_dir::Dir<'_> =
     include_dir::include_dir!("$CARGO_MANIFEST_DIR/assets/lasertrail");
+
+/// Rocket impact prediction (from RocketPrediction): an arrow at the rocket and
+/// a traced particle that previews the explosion where the rocket will hit.
+pub const PREDICTION: include_dir::Dir<'_> =
+    include_dir::include_dir!("$CARGO_MANIFEST_DIR/assets/rocketprediction");
+pub const PREDICTION_SYSTEMS: [&str; 3] = [
+    "rockettrail_prediction",
+    "rockettrail_prediction_explosion",
+    "rockettrail_arrow4",
+];
+/// Child systems attached to the main `rockettrail` system.
+pub const PREDICTION_ATTACH: [&str; 2] = ["rockettrail_prediction", "rockettrail_arrow4"];
 
 /// Folder name under `config.addons_dir`.
 pub const ADDON_FOLDER: &str = "lasertrail";
@@ -474,6 +486,116 @@ pub fn load_state_from_addon(addons_dir: &Path) -> Result<State, String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// rocket impact prediction
+// ---------------------------------------------------------------------------
+
+pub fn prediction_present(p: &PcfFile) -> bool {
+    p.elements.iter().any(|e| {
+        p.type_name(e) == b"DmeParticleSystemDefinition"
+            && e.element_name == b"rockettrail_prediction"
+    })
+}
+
+/// Whether the generated addon currently contains the prediction systems.
+pub fn prediction_enabled(addons_dir: &Path) -> bool {
+    let path = addon_dir(addons_dir).join("particles").join(PCF_FILES[0]);
+    PcfFile::load(&path)
+        .map(|pcf| prediction_present(&pcf))
+        .unwrap_or(false)
+}
+
+fn decode_prediction(name: &str) -> Result<PcfFile, String> {
+    let rel = format!("particles/{name}");
+    let bytes = PREDICTION
+        .get_file(&rel)
+        .ok_or_else(|| format!("Bundled rocket prediction {rel} is missing."))?
+        .contents();
+    let mut pcf = PcfFile::new(PathBuf::from(name));
+    pcf.decode_bytes(bytes)
+        .map_err(|e| format!("rocket prediction {name}: {e}"))?;
+    Ok(pcf)
+}
+
+fn attach_prediction_children(p: &mut PcfFile) -> Result<(), String> {
+    let rocket = p
+        .elements
+        .iter()
+        .position(|e| {
+            p.type_name(e) == b"DmeParticleSystemDefinition" && e.element_name == b"rockettrail"
+        })
+        .ok_or_else(|| "rockettrail system not found for rocket prediction.".to_string())?;
+    let mut children = element_array(p, rocket, "children");
+    for name in PREDICTION_ATTACH {
+        let child = p
+            .elements
+            .iter()
+            .enumerate()
+            .find(|(_, e)| {
+                p.type_name(e) == b"DmeParticleChild" && e.element_name == name.as_bytes()
+            })
+            .map(|(i, _)| i as u32)
+            .ok_or_else(|| format!("rocket prediction child {name} was not merged."))?;
+        if !children.contains(&child) {
+            children.push(child);
+        }
+    }
+    p.set_attribute_value(rocket, "children", AttrValue::ElementArray(children));
+    Ok(())
+}
+
+fn add_prediction(p: &mut PcfFile) -> Result<(), String> {
+    if prediction_present(p) {
+        return Ok(());
+    }
+    let file_name = p
+        .input_file
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let source = if file_name.eq_ignore_ascii_case("rockettrail_dx80.pcf") {
+        "rockettrail_dx80.pcf"
+    } else {
+        "rockettrail.pcf"
+    };
+    let prediction = decode_prediction(source)?;
+    let names: Vec<String> = PREDICTION_SYSTEMS.iter().map(|name| name.to_string()).collect();
+    let extracted = extract_elements(&prediction, &names);
+    merge_pcf_files(p, &extracted)
+        .map_err(|e| format!("Could not merge rocket prediction: {e}"))?;
+    attach_prediction_children(p)
+}
+
+fn write_prediction_assets(addon: &Path) -> Result<(), String> {
+    for rel in [
+        "materials/prediction/arrow4.vmt",
+        "materials/prediction/arrow4.vtf",
+    ] {
+        let file = PREDICTION
+            .get_file(rel)
+            .ok_or_else(|| format!("Bundled rocket prediction asset {rel} is missing."))?;
+        let dest = addon.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+        }
+        std::fs::write(&dest, file.contents())
+            .map_err(|e| format!("Could not write {}: {e}", dest.display()))?;
+    }
+    Ok(())
+}
+
+fn remove_prediction_assets(addon: &Path) {
+    let dir = addon.join("materials").join("prediction");
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// edits
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Clone)]
 pub struct ApplyReport {
     pub addon_dir: PathBuf,
@@ -481,24 +603,143 @@ pub struct ApplyReport {
     pub state: State,
 }
 
+struct Targets {
+    widest: f32,
+    lifetime_max: f32,
+    rate: f32,
+    core_alpha: f32,
+    color: [u8; 3],
+}
+
+fn targets_from(state: &State, edit: &Edit) -> Targets {
+    Targets {
+        widest: if edit.change_scale {
+            (state.widest_radius * edit.scale).max(1e-4)
+        } else {
+            state.widest_radius
+        },
+        lifetime_max: if edit.change_lifetime {
+            edit.lifetime_max
+        } else {
+            state.lifetime_max
+        },
+        rate: if edit.change_rate { edit.rate } else { state.rate },
+        core_alpha: if edit.change_alpha {
+            (state.core_alpha * edit.alpha_scale).clamp(0.0, 1.0)
+        } else {
+            state.core_alpha
+        },
+        color: if edit.change_color {
+            edit.color
+        } else {
+            state.base_color
+        },
+    }
+}
+
+/// Convert absolute slider targets into the relative edit understood by [`apply`].
+fn absolute_edit(state: &State, targets: &Targets) -> Edit {
+    let scale = if state.widest_radius.is_finite() && state.widest_radius > 1e-4 {
+        targets.widest / state.widest_radius
+    } else {
+        1.0
+    };
+    let alpha_scale = if state.core_alpha > 1e-4 {
+        targets.core_alpha / state.core_alpha
+    } else {
+        1.0
+    };
+    Edit {
+        scale,
+        lifetime_max: targets.lifetime_max,
+        rate: targets.rate,
+        alpha_scale,
+        color: targets.color,
+        change_scale: true,
+        change_lifetime: true,
+        change_rate: true,
+        change_alpha: true,
+        change_color: true,
+    }
+}
+
+fn write_pcf(pcf: &PcfFile, path: &Path) -> Result<(), String> {
+    pcf.save(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Write the requested edits to both PCFs in the generated addon.
 pub fn apply_edits(addons_dir: &Path, edit: &Edit) -> Result<ApplyReport, String> {
-    if edit.is_empty() {
+    apply_edits_with_prediction(addons_dir, edit, None)
+}
+
+/// Apply edits and optionally enable/disable the rocket impact prediction.
+///
+/// Toggling prediction rebuilds the PCFs from the embedded originals with the
+/// currently shown absolute values, so turning it off leaves no orphan elements.
+pub fn apply_edits_with_prediction(
+    addons_dir: &Path,
+    edit: &Edit,
+    prediction: Option<bool>,
+) -> Result<ApplyReport, String> {
+    let dir = ensure_addon(addons_dir)?;
+    let first = dir.join("particles").join(PCF_FILES[0]);
+    let current_pcf = PcfFile::load(&first).map_err(|e| format!("{}: {e}", first.display()))?;
+    let current = read_state(&current_pcf);
+    if current.layers.is_empty() {
+        return Err(format!("{}: no laser_* particle systems found.", first.display()));
+    }
+    let current_prediction = prediction_present(&current_pcf);
+    let desired_prediction = prediction.unwrap_or(current_prediction);
+    if edit.is_empty() && desired_prediction == current_prediction {
         return Err("No changes to apply — move a slider first.".to_string());
     }
-    let dir = ensure_addon(addons_dir)?;
-    let mut layers = 0usize;
-    for name in PCF_FILES {
-        let path = dir.join("particles").join(name);
-        let mut pcf = PcfFile::load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let state = read_state(&pcf);
-        if state.layers.is_empty() {
-            return Err(format!("{}: no laser_* particle systems found.", path.display()));
+    let mut layers = current.layers.len();
+
+    if desired_prediction != current_prediction {
+        let targets = targets_from(&current, edit);
+        for name in PCF_FILES {
+            write_embedded_file(
+                &PathBuf::from("particles").join(name),
+                &dir.join("particles").join(name),
+            )?;
         }
-        layers = state.layers.len();
-        apply(&mut pcf, &state, edit);
-        pcf.save(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for name in PCF_FILES {
+            let path = dir.join("particles").join(name);
+            let mut pcf = PcfFile::load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let state = read_state(&pcf);
+            if state.layers.is_empty() {
+                return Err(format!("{}: no laser_* particle systems found.", path.display()));
+            }
+            layers = state.layers.len();
+            let full = absolute_edit(&state, &targets);
+            apply(&mut pcf, &state, &full);
+            if desired_prediction {
+                add_prediction(&mut pcf)?;
+            }
+            write_pcf(&pcf, &path)?;
+        }
+        if desired_prediction {
+            write_prediction_assets(&dir)?;
+        } else {
+            remove_prediction_assets(&dir);
+        }
+    } else {
+        for name in PCF_FILES {
+            let path = dir.join("particles").join(name);
+            let mut pcf = PcfFile::load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let state = read_state(&pcf);
+            if state.layers.is_empty() {
+                return Err(format!("{}: no laser_* particle systems found.", path.display()));
+            }
+            layers = state.layers.len();
+            apply(&mut pcf, &state, edit);
+            write_pcf(&pcf, &path)?;
+        }
+        if desired_prediction {
+            write_prediction_assets(&dir)?;
+        }
     }
+
     let state = load_state_from_addon(addons_dir)?;
     Ok(ApplyReport {
         addon_dir: dir,
@@ -516,6 +757,7 @@ pub fn reset_to_original(addons_dir: &Path) -> Result<State, String> {
             &dir.join("particles").join(name),
         )?;
     }
+    remove_prediction_assets(&dir);
     load_state_from_addon(addons_dir)
 }
 
@@ -850,6 +1092,25 @@ mod tests {
         let discovered = groups.values().flatten().any(|a| a.file_path == ADDON_FOLDER || a.addon_name == ADDON_NAME);
         assert!(discovered, "generated addon was not discovered: {groups:?}");
 
+        // Rocket prediction is optional and must travel through the same
+        // addon -> staging -> VPK pipeline as the laser assets.
+        let st = load_state_from_addon(&config.addons_dir).unwrap();
+        let no_edit = Edit {
+            scale: 1.0,
+            lifetime_max: st.lifetime_max,
+            rate: st.rate,
+            alpha_scale: 1.0,
+            color: st.base_color,
+            change_scale: false,
+            change_lifetime: false,
+            change_rate: false,
+            change_alpha: false,
+            change_color: false,
+        };
+        assert!(no_edit.is_empty());
+        apply_edits_with_prediction(&config.addons_dir, &no_edit, Some(true)).unwrap();
+        assert!(prediction_enabled(&config.addons_dir));
+
         let opts = InstallOptions {
             disable_paint_colors: false,
             show_console_on_startup: false,
@@ -877,6 +1138,8 @@ mod tests {
             "materials/effects/trails_laser_halo.vmt",
             "materials/particle/circle.vmt",
             "materials/particle/transformers_devastation/td_elec_arc.vmt",
+            "materials/prediction/arrow4.vmt",
+            "materials/prediction/arrow4.vtf",
         ] {
             assert!(custom_files.iter().any(|f| f.eq_ignore_ascii_case(material)), "{material} missing from custom VPK");
         }
@@ -890,6 +1153,7 @@ mod tests {
         let mut patched = PcfFile::new(PathBuf::from("rockettrail.pcf"));
         patched.decode_bytes(&rockettrail_bytes).unwrap();
         assert_eq!(read_state(&patched).layers.len(), 5);
+        assert!(prediction_present(&patched), "rocket prediction was lost during install");
 
         let halloween_bytes = misc_vpk.get_file_data("particles/halloween.pcf").unwrap();
         let mut halloween = PcfFile::new(PathBuf::from("halloween.pcf"));
@@ -899,6 +1163,78 @@ mod tests {
             system_names.iter().any(|name| name == "rockettrail_airstrike_spin_1"),
             "nested addon halloween.pcf did not win over the generated vanilla copy"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prediction_toggle_preserves_laser_settings_and_can_be_reverted() {
+        let base = temp_dir("prediction");
+        let tuning = Edit {
+            scale: 0.5,
+            lifetime_max: 2.0,
+            rate: 40.0,
+            alpha_scale: 0.5,
+            color: [10, 20, 30],
+            change_scale: true,
+            change_lifetime: true,
+            change_rate: true,
+            change_alpha: true,
+            change_color: true,
+        };
+        apply_edits(&base, &tuning).unwrap();
+        let baseline = load_state_from_addon(&base).unwrap();
+        assert!(!prediction_enabled(&base));
+
+        let no_edit = Edit {
+            scale: 1.0,
+            lifetime_max: baseline.lifetime_max,
+            rate: baseline.rate,
+            alpha_scale: 1.0,
+            color: baseline.base_color,
+            change_scale: false,
+            change_lifetime: false,
+            change_rate: false,
+            change_alpha: false,
+            change_color: false,
+        };
+        assert!(no_edit.is_empty());
+
+        // Enable only the prediction mechanic: every laser value must survive.
+        apply_edits_with_prediction(&base, &no_edit, Some(true)).unwrap();
+        assert!(prediction_enabled(&base));
+        assert!(addon_dir(&base).join("materials/prediction/arrow4.vmt").is_file());
+        let enabled = load_state_from_addon(&base).unwrap();
+        assert_eq!(enabled.layers.len(), 5);
+        assert!((enabled.widest_radius - baseline.widest_radius).abs() < 1e-3);
+        assert!((enabled.core_radius - baseline.core_radius).abs() < 1e-3);
+        assert!((enabled.lifetime_min - baseline.lifetime_min).abs() < 1e-3);
+        assert!((enabled.lifetime_max - baseline.lifetime_max).abs() < 1e-3);
+        assert!((enabled.rate - baseline.rate).abs() < 1e-3);
+        assert!((enabled.core_alpha - baseline.core_alpha).abs() < 1e-3);
+        assert!((enabled.halo_alpha - baseline.halo_alpha).abs() < 1e-3);
+        assert_eq!(enabled.base_color, baseline.base_color);
+
+        // Applied again with nothing pending: rejected like a plain empty edit,
+        // and the merge itself is idempotent (no duplicate systems).
+        assert!(apply_edits_with_prediction(&base, &no_edit, Some(true)).is_err());
+        let pcf = PcfFile::load(&addon_dir(&base).join("particles").join(PCF_FILES[0])).unwrap();
+        let prediction_systems = pcf
+            .element_names_of_type("DmeParticleSystemDefinition")
+            .iter()
+            .filter(|name| name.as_str() == "rockettrail_prediction")
+            .count();
+        assert_eq!(prediction_systems, 1);
+
+        // Disable: prediction elements and its material are removed, tuning stays.
+        apply_edits_with_prediction(&base, &no_edit, Some(false)).unwrap();
+        assert!(!prediction_enabled(&base));
+        assert!(!addon_dir(&base).join("materials/prediction/arrow4.vmt").exists());
+        let disabled = load_state_from_addon(&base).unwrap();
+        assert_eq!(disabled.layers.len(), 5);
+        assert!((disabled.widest_radius - baseline.widest_radius).abs() < 1e-3);
+        assert!((disabled.core_radius - baseline.core_radius).abs() < 1e-3);
+        assert!((disabled.core_alpha - baseline.core_alpha).abs() < 1e-3);
+        assert_eq!(disabled.base_color, baseline.base_color);
         let _ = std::fs::remove_dir_all(&base);
     }
 

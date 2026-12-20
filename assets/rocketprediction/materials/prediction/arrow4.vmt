@@ -1,0 +1,7 @@
+"SpriteCard"
+{
+	"$basetexture"	"prediction\arrow4.vtf"
+	"$surfaceprop"	"no_decal"
+	"$additive"	1
+	"$vertexcolor"	1
+}
