@@ -27,13 +27,8 @@ pub const EMBEDDED: include_dir::Dir<'_> =
 /// a traced particle that previews the explosion where the rocket will hit.
 pub const PREDICTION: include_dir::Dir<'_> =
     include_dir::include_dir!("$CARGO_MANIFEST_DIR/assets/rocketprediction");
-pub const PREDICTION_SYSTEMS: [&str; 3] = [
-    "rockettrail_prediction",
-    "rockettrail_prediction_explosion",
-    "rockettrail_arrow4",
-];
-/// Child systems attached to the main `rockettrail` system.
-pub const PREDICTION_ATTACH: [&str; 2] = ["rockettrail_prediction", "rockettrail_arrow4"];
+
+
 
 /// Folder name under `config.addons_dir`.
 pub const ADDON_FOLDER: &str = "lasertrail";
@@ -517,16 +512,24 @@ fn decode_prediction(name: &str) -> Result<PcfFile, String> {
     Ok(pcf)
 }
 
-fn attach_prediction_children(p: &mut PcfFile) -> Result<(), String> {
-    let rocket = p
-        .elements
-        .iter()
-        .position(|e| {
-            p.type_name(e) == b"DmeParticleSystemDefinition" && e.element_name == b"rockettrail"
-        })
+fn prediction_system(p: &PcfFile, name: &str) -> Option<usize> {
+    p.elements.iter().position(|e| {
+        p.type_name(e) == b"DmeParticleSystemDefinition" && e.element_name == name.as_bytes()
+    })
+}
+
+fn attach_prediction_children(p: &mut PcfFile, impact: bool, marker: bool) -> Result<(), String> {
+    let rocket = prediction_system(p, "rockettrail")
         .ok_or_else(|| "rockettrail system not found for rocket prediction.".to_string())?;
     let mut children = element_array(p, rocket, "children");
-    for name in PREDICTION_ATTACH {
+    let mut attach = Vec::new();
+    if impact {
+        attach.push("rockettrail_prediction");
+    }
+    if marker {
+        attach.push("rockettrail_arrow4");
+    }
+    for name in attach {
         let child = p
             .elements
             .iter()
@@ -544,26 +547,143 @@ fn attach_prediction_children(p: &mut PcfFile) -> Result<(), String> {
     Ok(())
 }
 
-fn add_prediction(p: &mut PcfFile) -> Result<(), String> {
-    if prediction_present(p) {
+fn add_prediction(p: &mut PcfFile, impact: bool, marker: bool) -> Result<(), String> {
+    if !impact && !marker {
         return Ok(());
     }
-    let file_name = p
-        .input_file
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let source = if file_name.eq_ignore_ascii_case("rockettrail_dx80.pcf") {
-        "rockettrail_dx80.pcf"
-    } else {
-        "rockettrail.pcf"
+    let mut names: Vec<String> = Vec::new();
+    if impact {
+        names.push("rockettrail_prediction".to_string());
+        names.push("rockettrail_prediction_explosion".to_string());
+    }
+    if marker {
+        names.push("rockettrail_arrow4".to_string());
+    }
+    let missing: Vec<String> = names
+        .into_iter()
+        .filter(|name| prediction_system(p, name).is_none())
+        .collect();
+    if !missing.is_empty() {
+        let file_name = p
+            .input_file
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let source = if file_name.eq_ignore_ascii_case("rockettrail_dx80.pcf") {
+            "rockettrail_dx80.pcf"
+        } else {
+            "rockettrail.pcf"
+        };
+        let prediction = decode_prediction(source)?;
+        let extracted = extract_elements(&prediction, &missing);
+        merge_pcf_files(p, &extracted)
+            .map_err(|e| format!("Could not merge rocket prediction: {e}"))?;
+    }
+    attach_prediction_children(p, impact, marker)
+}
+
+/// Values shown in the interface for the rocket prediction section.
+#[derive(Debug, Clone, Copy)]
+pub struct PredictionSettings {
+    pub impact: bool,
+    pub marker: bool,
+    /// Multiplier applied to the explosion preview sphere.
+    pub ball_scale: f32,
+    pub ball_color: [u8; 3],
+}
+
+/// Desired prediction values written by Apply.
+#[derive(Debug, Clone, Copy)]
+pub struct PredictionOptions {
+    pub impact: bool,
+    pub marker: bool,
+    pub ball_scale: f32,
+    pub ball_color: [u8; 3],
+}
+
+impl Default for PredictionSettings {
+    fn default() -> Self {
+        PredictionSettings {
+            impact: false,
+            marker: false,
+            ball_scale: 1.0,
+            ball_color: [255, 108, 0],
+        }
+    }
+}
+
+fn ball_values(p: &PcfFile) -> Option<(f32, f32, f32, [u8; 3])> {
+    let sys = prediction_system(p, "rockettrail_prediction_explosion")?;
+    let system_radius = get_float(p, sys, "radius").unwrap_or(5.0);
+    let (radius_min, radius_max) = child_index(p, sys, "initializers", "Radius Random")
+        .map(|i| {
+            (
+                get_float(p, i, "radius_min").unwrap_or(150.0),
+                get_float(p, i, "radius_max").unwrap_or(150.0),
+            )
+        })
+        .unwrap_or((150.0, 150.0));
+    let color = child_index(p, sys, "initializers", "Color Random")
+        .and_then(|i| get_color(p, i, "color1"))
+        .map(|c| [c[0], c[1], c[2]])
+        .unwrap_or([255, 108, 0]);
+    Some((system_radius, radius_min, radius_max, color))
+}
+
+/// Reference values from the bundled prediction mod, so size is a multiplier.
+fn ball_defaults() -> (f32, f32, f32, [u8; 3]) {
+    decode_prediction("rockettrail.pcf")
+        .ok()
+        .and_then(|pcf| ball_values(&pcf))
+        .unwrap_or((5.0, 150.0, 150.0, [255, 108, 0]))
+}
+
+fn settings_from_pcf(p: &PcfFile) -> PredictionSettings {
+    let impact = prediction_system(p, "rockettrail_prediction").is_some();
+    let marker = prediction_system(p, "rockettrail_arrow4").is_some();
+    let (_, _, base_max, base_color) = ball_defaults();
+    let (ball_scale, ball_color) = ball_values(p)
+        .map(|(_, _, radius_max, color)| {
+            (
+                if base_max.abs() > 1e-4 { radius_max / base_max } else { 1.0 },
+                color,
+            )
+        })
+        .unwrap_or((1.0, base_color));
+    PredictionSettings {
+        impact,
+        marker,
+        ball_scale: ball_scale.clamp(0.05, 20.0),
+        ball_color,
+    }
+}
+
+/// Currently applied prediction values of the generated addon.
+pub fn read_prediction_settings(addons_dir: &Path) -> PredictionSettings {
+    let path = addon_dir(addons_dir).join("particles").join(PCF_FILES[0]);
+    match PcfFile::load(&path) {
+        Ok(pcf) => settings_from_pcf(&pcf),
+        Err(_) => PredictionSettings::default(),
+    }
+}
+
+fn set_ball(p: &mut PcfFile, scale: f32, color: [u8; 3]) -> Result<(), String> {
+    let Some(sys) = prediction_system(p, "rockettrail_prediction_explosion") else {
+        return Ok(());
     };
-    let prediction = decode_prediction(source)?;
-    let names: Vec<String> = PREDICTION_SYSTEMS.iter().map(|name| name.to_string()).collect();
-    let extracted = extract_elements(&prediction, &names);
-    merge_pcf_files(p, &extracted)
-        .map_err(|e| format!("Could not merge rocket prediction: {e}"))?;
-    attach_prediction_children(p)
+    let (base_radius, base_min, base_max, _) = ball_defaults();
+    let scale = if scale.is_finite() { scale.clamp(0.05, 20.0) } else { 1.0 };
+    set_float(p, sys, "radius", base_radius * scale);
+    if let Some(i) = child_index(p, sys, "initializers", "Radius Random") {
+        set_float(p, i, "radius_min", base_min * scale);
+        set_float(p, i, "radius_max", base_max * scale);
+    }
+    if let Some(i) = child_index(p, sys, "initializers", "Color Random") {
+        set_color(p, i, "color1", [color[0], color[1], color[2], 255]);
+        set_color(p, i, "color2", [color[0], color[1], color[2], 255]);
+    }
+    set_color(p, sys, "color", [color[0], color[1], color[2], 255]);
+    Ok(())
 }
 
 fn write_prediction_assets(addon: &Path) -> Result<(), String> {
@@ -672,14 +792,33 @@ pub fn apply_edits(addons_dir: &Path, edit: &Edit) -> Result<ApplyReport, String
     apply_edits_with_prediction(addons_dir, edit, None)
 }
 
-/// Apply edits and optionally enable/disable the rocket impact prediction.
+/// Apply edits and optionally enable/disable both prediction parts.
 ///
-/// Toggling prediction rebuilds the PCFs from the embedded originals with the
-/// currently shown absolute values, so turning it off leaves no orphan elements.
+/// Kept for callers that only need an on/off switch; the GUI uses
+/// [`apply_edits_with_options`] for the separate marker and ball controls.
 pub fn apply_edits_with_prediction(
     addons_dir: &Path,
     edit: &Edit,
     prediction: Option<bool>,
+) -> Result<ApplyReport, String> {
+    let current = read_prediction_settings(addons_dir);
+    let options = prediction.map(|on| PredictionOptions {
+        impact: on,
+        marker: on,
+        ball_scale: current.ball_scale,
+        ball_color: current.ball_color,
+    });
+    apply_edits_with_options(addons_dir, edit, options.as_ref())
+}
+
+/// Apply laser edits and prediction options.
+///
+/// Toggling prediction rebuilds the PCFs from the embedded originals with the
+/// currently shown absolute values, so turning it off leaves no orphan elements.
+pub fn apply_edits_with_options(
+    addons_dir: &Path,
+    edit: &Edit,
+    prediction: Option<&PredictionOptions>,
 ) -> Result<ApplyReport, String> {
     let dir = ensure_addon(addons_dir)?;
     let first = dir.join("particles").join(PCF_FILES[0]);
@@ -688,14 +827,26 @@ pub fn apply_edits_with_prediction(
     if current.layers.is_empty() {
         return Err(format!("{}: no laser_* particle systems found.", first.display()));
     }
-    let current_prediction = prediction_present(&current_pcf);
-    let desired_prediction = prediction.unwrap_or(current_prediction);
-    if edit.is_empty() && desired_prediction == current_prediction {
+    let current_prediction = settings_from_pcf(&current_pcf);
+    let desired = prediction
+        .map(|options| PredictionSettings {
+            impact: options.impact,
+            marker: options.marker,
+            ball_scale: options.ball_scale,
+            ball_color: options.ball_color,
+        })
+        .unwrap_or(current_prediction);
+    let toggled = desired.impact != current_prediction.impact
+        || desired.marker != current_prediction.marker;
+    let ball_tuning = desired.impact
+        && ((desired.ball_scale - current_prediction.ball_scale).abs() > 1e-4
+            || desired.ball_color != current_prediction.ball_color);
+    if edit.is_empty() && !toggled && !ball_tuning {
         return Err("No changes to apply — move a slider first.".to_string());
     }
     let mut layers = current.layers.len();
 
-    if desired_prediction != current_prediction {
+    if toggled {
         let targets = targets_from(&current, edit);
         for name in PCF_FILES {
             write_embedded_file(
@@ -713,15 +864,11 @@ pub fn apply_edits_with_prediction(
             layers = state.layers.len();
             let full = absolute_edit(&state, &targets);
             apply(&mut pcf, &state, &full);
-            if desired_prediction {
-                add_prediction(&mut pcf)?;
+            add_prediction(&mut pcf, desired.impact, desired.marker)?;
+            if desired.impact {
+                set_ball(&mut pcf, desired.ball_scale, desired.ball_color)?;
             }
             write_pcf(&pcf, &path)?;
-        }
-        if desired_prediction {
-            write_prediction_assets(&dir)?;
-        } else {
-            remove_prediction_assets(&dir);
         }
     } else {
         for name in PCF_FILES {
@@ -733,11 +880,16 @@ pub fn apply_edits_with_prediction(
             }
             layers = state.layers.len();
             apply(&mut pcf, &state, edit);
+            if desired.impact {
+                set_ball(&mut pcf, desired.ball_scale, desired.ball_color)?;
+            }
             write_pcf(&pcf, &path)?;
         }
-        if desired_prediction {
-            write_prediction_assets(&dir)?;
-        }
+    }
+    if desired.marker {
+        write_prediction_assets(&dir)?;
+    } else {
+        remove_prediction_assets(&dir);
     }
 
     let state = load_state_from_addon(addons_dir)?;
@@ -1235,6 +1387,99 @@ mod tests {
         assert!((disabled.core_radius - baseline.core_radius).abs() < 1e-3);
         assert!((disabled.core_alpha - baseline.core_alpha).abs() < 1e-3);
         assert_eq!(disabled.base_color, baseline.base_color);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn marker_and_explosion_ball_are_independent_settings() {
+        let base = temp_dir("prediction-parts");
+        let tuning = Edit {
+            scale: 0.5,
+            lifetime_max: 2.0,
+            rate: 40.0,
+            alpha_scale: 0.5,
+            color: [10, 20, 30],
+            change_scale: true,
+            change_lifetime: true,
+            change_rate: true,
+            change_alpha: true,
+            change_color: true,
+        };
+        apply_edits(&base, &tuning).unwrap();
+        let baseline = load_state_from_addon(&base).unwrap();
+        let no_edit = Edit {
+            scale: 1.0,
+            lifetime_max: baseline.lifetime_max,
+            rate: baseline.rate,
+            alpha_scale: 1.0,
+            color: baseline.base_color,
+            change_scale: false,
+            change_lifetime: false,
+            change_rate: false,
+            change_alpha: false,
+            change_color: false,
+        };
+
+        // Marker only: no impact preview, no prediction system.
+        let marker_only = PredictionOptions {
+            impact: false,
+            marker: true,
+            ball_scale: 1.0,
+            ball_color: [255, 108, 0],
+        };
+        apply_edits_with_options(&base, &no_edit, Some(&marker_only)).unwrap();
+        let settings = read_prediction_settings(&base);
+        assert!(settings.marker);
+        assert!(!settings.impact);
+        assert!(addon_dir(&base).join("materials/prediction/arrow4.vmt").is_file());
+        let pcf = PcfFile::load(&addon_dir(&base).join("particles").join(PCF_FILES[0])).unwrap();
+        assert!(prediction_system(&pcf, "rockettrail_arrow4").is_some());
+        assert!(prediction_system(&pcf, "rockettrail_prediction").is_none());
+        assert_eq!(read_state(&pcf).layers.len(), 5);
+
+        // Impact preview with a custom ball size/colour, marker kept.
+        let both = PredictionOptions {
+            impact: true,
+            marker: true,
+            ball_scale: 2.0,
+            ball_color: [0, 255, 0],
+        };
+        apply_edits_with_options(&base, &no_edit, Some(&both)).unwrap();
+        let settings = read_prediction_settings(&base);
+        assert!(settings.impact);
+        assert!(settings.marker);
+        assert!((settings.ball_scale - 2.0).abs() < 1e-3, "{}", settings.ball_scale);
+        assert_eq!(settings.ball_color, [0, 255, 0]);
+        let state = load_state_from_addon(&base).unwrap();
+        assert!((state.widest_radius - baseline.widest_radius).abs() < 1e-3);
+        assert!((state.core_alpha - baseline.core_alpha).abs() < 1e-3);
+        assert_eq!(state.base_color, baseline.base_color);
+
+        // Marker off keeps the impact preview and its custom ball.
+        let impact_only = PredictionOptions {
+            marker: false,
+            ..both
+        };
+        apply_edits_with_options(&base, &no_edit, Some(&impact_only)).unwrap();
+        let settings = read_prediction_settings(&base);
+        assert!(settings.impact);
+        assert!(!settings.marker);
+        assert!((settings.ball_scale - 2.0).abs() < 1e-3);
+        assert!(!addon_dir(&base).join("materials/prediction/arrow4.vmt").exists());
+
+        // Everything off restores the plain laser addon.
+        let none = PredictionOptions {
+            impact: false,
+            marker: false,
+            ..both
+        };
+        apply_edits_with_options(&base, &no_edit, Some(&none)).unwrap();
+        let settings = read_prediction_settings(&base);
+        assert!(!settings.impact);
+        assert!(!settings.marker);
+        let pcf = PcfFile::load(&addon_dir(&base).join("particles").join(PCF_FILES[0])).unwrap();
+        assert!(prediction_system(&pcf, "rockettrail_prediction").is_none());
+        assert_eq!(read_state(&pcf).layers.len(), 5);
         let _ = std::fs::remove_dir_all(&base);
     }
 

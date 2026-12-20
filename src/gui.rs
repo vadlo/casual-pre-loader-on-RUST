@@ -197,6 +197,12 @@ pub struct App {
     laser_color: [u8; 3],
     laser_prediction: bool,
     laser_prediction_applied: bool,
+    laser_marker: bool,
+    laser_marker_applied: bool,
+    laser_ball_scale: f32,
+    laser_ball_color: [u8; 3],
+    laser_ball_scale_applied: f32,
+    laser_ball_color_applied: [u8; 3],
     laser_auto_install: bool,
     laser_status: String,
 }
@@ -247,7 +253,7 @@ impl App {
         } else {
             i18n::tr("Bundled laser trail loaded. Move a slider, then Apply.").to_string()
         };
-        let laser_prediction = lasertrail::prediction_enabled(&config.addons_dir);
+        let prediction = lasertrail::read_prediction_settings(&config.addons_dir);
         let mod_urls = load_mod_urls(&config);
 
         App {
@@ -326,8 +332,14 @@ impl App {
             laser_color,
             laser_state,
             laser_error,
-            laser_prediction,
-            laser_prediction_applied: laser_prediction,
+            laser_prediction: prediction.impact,
+            laser_prediction_applied: prediction.impact,
+            laser_marker: prediction.marker,
+            laser_marker_applied: prediction.marker,
+            laser_ball_scale: prediction.ball_scale,
+            laser_ball_color: prediction.ball_color,
+            laser_ball_scale_applied: prediction.ball_scale,
+            laser_ball_color_applied: prediction.ball_color,
             laser_auto_install: true,
             laser_status,
         }
@@ -675,8 +687,15 @@ impl App {
                 };
                 self.laser_state = Some(state);
                 self.laser_error = None;
-                self.laser_prediction = lasertrail::prediction_enabled(&self.config.addons_dir);
-                self.laser_prediction_applied = self.laser_prediction;
+                let prediction = lasertrail::read_prediction_settings(&self.config.addons_dir);
+                self.laser_prediction = prediction.impact;
+                self.laser_prediction_applied = prediction.impact;
+                self.laser_marker = prediction.marker;
+                self.laser_marker_applied = prediction.marker;
+                self.laser_ball_scale = prediction.ball_scale;
+                self.laser_ball_scale_applied = prediction.ball_scale;
+                self.laser_ball_color = prediction.ball_color;
+                self.laser_ball_color_applied = prediction.ball_color;
             }
             Ok(_) => {
                 self.laser_state = None;
@@ -738,8 +757,18 @@ impl App {
             self.laser_status = i18n::tr("Laser trail files are not loaded.").to_string();
             return;
         };
-        let prediction = self.laser_prediction;
-        if edit.is_empty() && prediction == self.laser_prediction_applied {
+        let prediction = lasertrail::PredictionOptions {
+            impact: self.laser_prediction,
+            marker: self.laser_marker,
+            ball_scale: self.laser_ball_scale,
+            ball_color: self.laser_ball_color,
+        };
+        let prediction_dirty = self.laser_prediction != self.laser_prediction_applied
+            || self.laser_marker != self.laser_marker_applied
+            || (self.laser_prediction
+                && ((self.laser_ball_scale - self.laser_ball_scale_applied).abs() > 1e-4
+                    || self.laser_ball_color != self.laser_ball_color_applied));
+        if edit.is_empty() && !prediction_dirty {
             self.laser_status = i18n::tr("No changes — move a slider first.").to_string();
             return;
         }
@@ -752,7 +781,7 @@ impl App {
         self.progress_message = i18n::tr("Writing particle files...").to_string();
         std::thread::spawn(move || {
             let _ = tx.send(Message::Progress(40, i18n::tr("Writing particle files...").to_string()));
-            let result = lasertrail::apply_edits_with_prediction(&config.addons_dir, &edit, Some(prediction))
+            let result = lasertrail::apply_edits_with_options(&config.addons_dir, &edit, Some(&prediction))
                 .map(|report| LaserOutcome::Applied(report.layers));
             let _ = tx.send(Message::LaserDone(result));
         });
@@ -2676,23 +2705,57 @@ impl App {
                         ui.add_space(10.0);
                         ui.heading(i18n::tr("Rocket impact prediction"));
                         ui.horizontal(|ui| {
-                            let mut prediction = self.laser_prediction;
+                            let mut impact = self.laser_prediction;
                             if ui
                                 .checkbox(
-                                    &mut prediction,
+                                    &mut impact,
                                     i18n::tr("Show predicted impact point and explosion preview"),
                                 )
                                 .changed()
                             {
-                                self.laser_prediction = prediction;
+                                self.laser_prediction = impact;
+                            }
+                            let mut marker = self.laser_marker;
+                            if ui
+                                .checkbox(&mut marker, i18n::tr("Show rocket marker"))
+                                .changed()
+                            {
+                                self.laser_marker = marker;
                             }
                         });
                         ui.label(
                             egui::RichText::new(i18n::tr(
-                                "Adds a marker at the rocket and a traced preview of the explosion at the impact point. Press Apply to rebuild the particle files.",
+                                "Traces the rocket path and previews the explosion at the impact point. Press Apply to rebuild the particle files.",
                             ))
                             .color(FG_MUTED),
                         );
+                        ui.label(
+                            egui::RichText::new(i18n::tr(
+                                "The rocket marker is a spinning arrow drawn around the projectile.",
+                            ))
+                            .color(FG_MUTED),
+                        );
+                        ui.add_enabled_ui(self.laser_prediction, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(i18n::tr("Explosion ball size"));
+                                ui.add(
+                                    egui::Slider::new(&mut self.laser_ball_scale, 0.25..=3.0)
+                                        .step_by(0.01)
+                                        .fixed_decimals(2)
+                                        .text("×"),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(i18n::tr("Explosion ball colour"));
+                                ui.color_edit_button_srgb(&mut self.laser_ball_color);
+                                ui.label(format!(
+                                    "#{:02X}{:02X}{:02X}",
+                                    self.laser_ball_color[0],
+                                    self.laser_ball_color[1],
+                                    self.laser_ball_color[2]
+                                ));
+                            });
+                        });
 
                         // ---- preview ----
                         ui.add_space(10.0);
@@ -2746,6 +2809,9 @@ impl App {
                                 self.laser_rate = state.rate;
                                 self.laser_color = state.base_color;
                                 self.laser_prediction = self.laser_prediction_applied;
+                                self.laser_marker = self.laser_marker_applied;
+                                self.laser_ball_scale = self.laser_ball_scale_applied;
+                                self.laser_ball_color = self.laser_ball_color_applied;
                                 self.laser_status =
                                     i18n::tr("Sliders reset to the current file values.").to_string();
                             }
